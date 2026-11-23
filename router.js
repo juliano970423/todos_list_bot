@@ -470,8 +470,19 @@ function validateBatchItems(rawTasks, refDate, existingTodos = []) {
         }
 
         // 單次任務過去時間檢查（60 秒寬限）
-        if (!rule && remindTs !== -1 && remindTs <= nowUtcTs - 60) {
-          errors.push("時間已過去（單次任務不可為過去時間）");
+        // 全天任務（無 HH:MM）的 remindAt 落在當日 00:00（或 chrono 補的 12:00），
+        // 「今天」照 0 點判必定過期（例：今天晚上寫 webwork → today 00:00 → 被誤擋）。
+        // 全天改用「該日期的 23:59:59」判定：當天還沒結束就不算過去；昨天以前仍擋。
+        if (!rule && remindTs !== -1) {
+          let checkTs = remindTs;
+          if (allDay && finalDate && !isNaN(finalDate.getTime())) {
+            const endOfDay = new Date(finalDate);
+            endOfDay.setHours(23, 59, 59, 0);
+            checkTs = localDateToUtcTs(endOfDay);
+          }
+          if (checkTs <= nowUtcTs - 60) {
+            errors.push("時間已過去（單次任務不可為過去時間）");
+          }
         }
         // rule 與 time 週期一致性（warning，不擋存）
         if (rule && !ruleErr && remindTs !== -1) {

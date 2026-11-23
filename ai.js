@@ -77,6 +77,7 @@ The input may contain ONE task or MULTIPLE tasks. You MUST split correctly.
    - For "明天" (tomorrow), return in English parseable format: "tomorrow".
    - For "後天" (the day after tomorrow), return in English parseable format: "in 2 days".
    - If user says both date and time (e.g. "Jan 1st at 9pm", "兩天後晚上9點", "今天下午8點52分"), return in English parseable format: "Jan 1st 21:00", "in 2 days 20:52", "today 20:52", "tomorrow 20:52".
+   - **TIME-OF-DAY WORD + DATE but NO clock time -> MUST infer a default HH:MM (NEVER drop the time-of-day word)**: when a date is combined with 早上/上午/中午/下午/傍晚/晚上/今晚/今早/明早/明晚 but no specific HH:MM is spoken, output "date HH:MM" with this mapping: 早上/上午/今早/明早 -> "08:00", 中午 -> "12:00", 下午 -> "15:00", 傍晚 -> "18:00", 晚上/今晚/明晚 -> "20:00". The resulting time contains HH:MM, so isAllDay MUST be false. Example: "今天晚上寫 webwork" -> time "today 20:00" (NOT "today"), isAllDay false.
    - Dates WITHOUT an explicit year (e.g. "1月1號", "Jan 1st") stay year-less ("Jan 1st"); the program rolls them to the next future occurrence. Do NOT invent a year.
    - If no specific time/date mentioned, return null.
    - **RECURRING + TIME**: if rule != null and a specific clock time is mentioned, time MUST be ONLY the clock time "HH:MM" (e.g. "13:00"). NEVER put weekday names (e.g. "Thursday") in time when rule is weekly:X — the weekday belongs in rule. Day-of-week only appears in time for NON-recurring tasks (e.g. "next Monday").
@@ -114,6 +115,7 @@ The input may contain ONE task or MULTIPLE tasks. You MUST split correctly.
 # Input: "明天買牛奶" -> {"tasks":[{"task":"買牛奶","time":"tomorrow","rule":null,"isAllDay":true}]}
 # Input: "明天買牛奶、麵包" -> {"tasks":[{"task":"買牛奶","time":"tomorrow","rule":null,"isAllDay":true},{"task":"買麵包","time":"tomorrow","rule":null,"isAllDay":true}]}
 # Input: "今天下午3點開會，明天早上9點看醫生" -> {"tasks":[{"task":"開會","time":"today 15:00","rule":null,"isAllDay":false},{"task":"看醫生","time":"tomorrow 09:00","rule":null,"isAllDay":false}]}
+# Input: "今天晚上寫 webwork" (time-of-day word, no clock -> infer 20:00) -> {"tasks":[{"task":"寫 webwork","time":"today 20:00","rule":null,"isAllDay":false}]}
 # Input: "2026年3月6日開會" -> {"tasks":[{"task":"開會","time":"2026-03-06","rule":null,"isAllDay":true}]}
 # Input: "明年1月1號跨年" (now is 2026) -> {"tasks":[{"task":"跨年","time":"2027-01-01","rule":null,"isAllDay":true}]}
 # Input: "每週五完成微積分webwork" (no HH:MM -> all-day; weekday only in rule, NEVER in time) -> {"tasks":[{"task":"完成微積分webwork","time":null,"rule":"weekly:5","isAllDay":true}]}
