@@ -71,7 +71,9 @@ async function getEmailState(env, mailboxKey) {
     let processed = [];
     try { processed = JSON.parse(row.processed_uidls || "[]"); } catch { processed = []; }
     return { processed, lastDigestDate: row.last_digest_date || "" };
-  } catch {
+  } catch (e) {
+    // 靜默回預設值會讓同一封信被重複處理，必須留下紀錄
+    console.error("[email_state] 讀取失敗(回預設值):", e?.message || e);
     return { processed: [], lastDigestDate: "" };
   }
 }
@@ -96,7 +98,9 @@ async function getReportState(env, kind) {
   try {
     const row = await env.DB.prepare("SELECT last_date FROM report_state WHERE kind = ?").bind(kind).first();
     return row ? (row.last_date || "") : "";
-  } catch {
+  } catch (e) {
+    // 靜默回 "" 會讓每日彙整重發，必須留下紀錄
+    console.error("[report_state] 讀取失敗(回空字串):", e?.message || e);
     return "";
   }
 }
@@ -192,27 +196,36 @@ async function getPendingDeleteIds(env, userId) {
     if (!row) return [];
     const arr = JSON.parse(row.ids || "[]");
     return Array.isArray(arr) ? arr.map(String) : [];
-  } catch {
+  } catch (e) {
+    // 靜默回 [] 會讓勾選狀態莫名消失，必須留下紀錄
+    console.error("[pendingDelete] 讀取失敗(回空清單):", e?.message || e);
     return [];
   }
 }
 
 async function savePendingDeleteIds(env, userId, ids, context = "") {
   const arr = Array.isArray(ids) ? ids.map(String) : [];
-  await env.DB.prepare(`
-    INSERT INTO pending_delete (user_id, ids, context, updated_at)
-    VALUES (?, ?, ?, CURRENT_TIMESTAMP)
-    ON CONFLICT(user_id) DO UPDATE SET
-      ids = excluded.ids,
-      context = excluded.context,
-      updated_at = CURRENT_TIMESTAMP
-  `).bind(String(userId), JSON.stringify(arr), String(context || "")).run();
+  try {
+    await env.DB.prepare(`
+      INSERT INTO pending_delete (user_id, ids, context, updated_at)
+      VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+      ON CONFLICT(user_id) DO UPDATE SET
+        ids = excluded.ids,
+        context = excluded.context,
+        updated_at = CURRENT_TIMESTAMP
+    `).bind(String(userId), JSON.stringify(arr), String(context || "")).run();
+  } catch (e) {
+    // best-effort：寫入失敗不阻斷按鈕操作，但不能靜默吞掉（勾選狀態會默默錯位）
+    console.error(`[pendingDelete] 儲存失敗 context=${context || "-"}:`, e?.message || e);
+  }
 }
 
 async function clearPendingDelete(env, userId) {
   try {
     await env.DB.prepare("DELETE FROM pending_delete WHERE user_id = ?").bind(String(userId)).run();
-  } catch { /* 初始化前的清理失敗不影響流程 */ }
+  } catch (e) {
+    console.error("[pendingDelete] 清除失敗:", e?.message || e);
+  }
 }
 
 // 標完成（批次、限本人）：status 2（已提醒待確認）或 0 -> 1（進 /history）

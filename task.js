@@ -75,6 +75,26 @@ function logSendError(tag, stage, e) {
   if (e?.stack) console.error(`[${tag}] stack: ${String(e.stack).slice(0, 800)}`);
 }
 
+// Telegram benign 400：把同一則訊息編輯成完全一樣的內容＋按鈕時會發生（重複點按鈕）。
+// 這不是錯誤，但沒攔住就會進 grammy 預設 errorHandler → Worker 500 → Telegram 重送同一筆 update。
+function isMessageNotModified(e) {
+  if (e?.error_code !== 400) return false;
+  const desc = e?.response?.description || e?.description || e?.message || "";
+  return /message is not modified/i.test(String(desc));
+}
+
+// 編輯訊息的安全版：not-modified 靜默略過（畫面本來就是最新），
+// 其餘編輯失敗只記錄不往外拋，避免單一 UI 編輯失敗把整個 handler 中斷。
+async function safeEditMessageText(ctx, text, options = {}) {
+  try {
+    return await ctx.editMessageText(text, options);
+  } catch (e) {
+    if (isMessageNotModified(e)) return null;
+    logSendError("editMessageText", "就地編輯", e);
+    return null;
+  }
+}
+
 // --- 4. 渲染清單 (List) ---
 async function renderList(ctx, env, label, startTs = null, endTs = null, aiResult = null) {
   const userId = ctx.from.id.toString();
@@ -992,5 +1012,8 @@ export {
   sendChunked,
   sendBotMessageHtml,
   recurringMatchesRange,
-  nextOccurrenceInRange
+  nextOccurrenceInRange,
+  logSendError,
+  isMessageNotModified,
+  safeEditMessageText
 };

@@ -1,7 +1,7 @@
 import { Bot, InlineKeyboard } from "grammy";
 import { initDatabase } from "./db.js";
 import { handleMessage, handleCallbackQuery } from "./router.js";
-import { processScheduledReminders } from "./task.js";
+import { processScheduledReminders, isMessageNotModified, logSendError } from "./task.js";
 import { handleEmailNow, handleEmailStatus, handleEmailRaw, runEmailDigest } from "./email_digest.js";
 import { getNowTaipei } from "./time.js";
 
@@ -109,6 +109,18 @@ export default {
     // --- 7. Callback 互動處理 ---
     bot.on("callback_query:data", async (ctx) => {
       await handleCallbackQuery(ctx, env);
+    });
+
+    // --- 全域錯誤處理（之前沒設 → grammy 預設 handler 會 log 後 rethrow → Worker 500 →
+    //     Telegram 重送同一筆 update，重跑整個 handler 造成重複存檔/重複編輯）---
+    // benign 400（重複編輯成相同內容、callback answer 過期）略過不記；
+    // 其餘錯誤只記錄不往外拋 → fetch 回 200，Telegram 不再重送。
+    bot.catch((err) => {
+      const inner = err?.error ?? err;
+      if (isMessageNotModified(inner)) return;
+      const desc = String(inner?.response?.description || inner?.description || "");
+      if (inner?.error_code === 400 && /query is too old|query ID is invalid/i.test(desc)) return;
+      logSendError("bot.catch", `update ${err?.ctx?.update?.update_id}`, inner);
     });
 
     // 使用 Grammy 的 webhook 适配器

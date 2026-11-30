@@ -2,7 +2,7 @@
 import { Bot, InlineKeyboard } from "grammy";
 import * as chrono from "chrono-node";
 import { getTaskPrompt, getQueryPrompt, callAI, parseTimeLocally, parseQueryLocally, normalizeAIResult, looksLikeBatch } from "./ai.js";
-import { sendConfirmation, sendBatchConfirmation, decodeBatchPayload, renderList, refreshListView, renderHistory, renderRecurringTasks, escapeHtml, unescapeHtml, recurringMatchesRange } from "./task.js";
+import { sendConfirmation, sendBatchConfirmation, decodeBatchPayload, renderList, refreshListView, renderHistory, renderRecurringTasks, escapeHtml, unescapeHtml, recurringMatchesRange, isMessageNotModified, safeEditMessageText } from "./task.js";
 import { addTodo, addTodosBatch, getTodos, deleteTodosByIds, getPendingDeleteIds, savePendingDeleteIds, clearPendingDelete, markTodosDone, snoozeTodo } from "./db.js";
 import { TAIPEI_OFFSET, getTodayAndFutureRangeTaipei, getTodayRangeTaipei, getNowTaipei, localDateToUtcTs, formatShortDateSmart } from "./time.js";
 
@@ -730,14 +730,18 @@ async function processTaskWithAI(ctx, env, text, isRejudgment = false) {
     // Handle error message based on context
     if (isRejudgment) {
       // If this is a re-judgment from callback, edit the current message
-      await ctx.editMessageText(errorMsg, { parse_mode: "HTML" });
+      await safeEditMessageText(ctx, errorMsg, { parse_mode: "HTML" });
     } else {
       // Otherwise, edit the wait message
       if (waitMsg) {
-        await ctx.api.editMessageText(ctx.chat.id, waitMsg.message_id, errorMsg, { parse_mode: "HTML" }).catch(() => {
-          // If editing fails (message doesn't exist), reply with a new message instead
-          ctx.reply(errorMsg, { parse_mode: "HTML" });
-        });
+        try {
+          await ctx.api.editMessageText(ctx.chat.id, waitMsg.message_id, errorMsg, { parse_mode: "HTML" });
+        } catch (e) {
+          // not-modified = 畫面已是這段錯誤（重試/重複編輯），不補發新訊息
+          if (isMessageNotModified(e)) return;
+          // 其他編輯失敗（訊息不存在）：補發新訊息，確保使用者看得到錯誤
+          await ctx.reply(errorMsg, { parse_mode: "HTML" }).catch(() => {});
+        }
       }
     }
   }
@@ -849,7 +853,12 @@ async function handleQuery(ctx, env, text, mode) {
 
     // 如果是 re-judgment context，編輯當前訊息；否則編輯等待訊息
     if (waitMsg) {
-      await ctx.api.editMessageText(ctx.chat.id, waitMsg.message_id, errorMsg, { parse_mode: "HTML" });
+      try {
+        await ctx.api.editMessageText(ctx.chat.id, waitMsg.message_id, errorMsg, { parse_mode: "HTML" });
+      } catch (e) {
+        // not-modified = 畫面已是這段錯誤，不補發新訊息
+        if (!isMessageNotModified(e)) await ctx.reply(errorMsg, { parse_mode: "HTML" });
+      }
     } else {
       await ctx.reply(errorMsg, { parse_mode: "HTML" });
     }
@@ -865,9 +874,12 @@ async function handleCallbackQuery(ctx, env) {
   const answerCb = (text) => ctx.answerCallbackQuery(text).catch(() => {});
   await answerCb();
 
+  // 就地編輯的安全版（not-modified 靜默略過、其餘記錄不中斷 handler）
+  const editMsg = (text, options) => safeEditMessageText(ctx, text, options);
+
   if (data === "cancel") {
     await clearPendingDelete(env, userId).catch(() => {});
-    return ctx.editMessageText("喵～已取消操作。");
+    return editMsg("喵～已取消操作。");
   }
 
   // 儲存邏輯
@@ -875,46 +887,53 @@ async function handleCallbackQuery(ctx, env) {
     const [_, ts, rule, allDay] = data.split("|");
     // 從原始訊息中提取任務名稱 (使用 Regex 抓取 "📝 內容：" 後面的字)
     const match = ctx.callbackQuery.message.text.match(/內容：(.+)/);
+    // 冪等守衛：確認訊息已被處理過（文字已不是確認 UI）→ 不重複存檔。
+    // 否則會插入一筆「未命名任務」垃圾資料並誤報「資料庫錯誤」
+    if (!match) return answerCb("喵～這個確認已處理過了喵");
     // 訊息中的任務文字已 escapeHtml，回存前先還原
-    const taskName = match ? unescapeHtml(match[1].trim()).slice(0, 200) : "未命名任務";
+    const taskName = unescapeHtml(match[1].trim()).slice(0, 200);
 
     try {
       await addTodo(env, userId, taskName, ts, rule, allDay);
-      return ctx.editMessageText(`✅ 喵～已儲存任務：<b>${escapeHtml(taskName)}</b>`, { parse_mode: "HTML" });
+      return editMsg(`✅ 喵～已儲存任務：<b>${escapeHtml(taskName)}</b>`, { parse_mode: "HTML" });
     } catch (e) {
-      return ctx.editMessageText(`❌ 喵嗚～資料庫錯誤：${e.message}`);
+      return editMsg(`❌ 喵嗚～資料庫錯誤：${e.message}`);
     }
   }
 
   // 批次儲存：全部有效任務一次寫入
   if (data === "svall") {
+    const msgText = ctx.callbackQuery.message.text || ctx.callbackQuery.message.caption || "";
+    // 冪等守衛：確認訊息已被處理過（無 BATCH_DATA）→ 不重複存檔、不誤報失敗
+    if (!/BATCH_DATA:/.test(msgText)) return answerCb("喵～這個確認已處理過了喵");
     try {
-      const msgText = ctx.callbackQuery.message.text || ctx.callbackQuery.message.caption || "";
       const items = extractBatchDataFromMessage(msgText);
       if (!items.length) return answerCb("喵～沒有可儲存的任務");
       await addTodosBatch(env, userId, items);
       const names = items.map((t, i) => `${i + 1}. ${t.task}`).join("\n");
-      return ctx.editMessageText(`✅ 喵～已批次儲存 ${items.length} 筆任務：\n${names}`.slice(0, 3500));
+      return editMsg(`✅ 喵～已批次儲存 ${items.length} 筆任務：\n${names}`.slice(0, 3500));
     } catch (e) {
       console.error("[svall] error:", e);
-      return ctx.editMessageText(`❌ 喵嗚～批次儲存失敗：${e.message}`);
+      return editMsg(`❌ 喵嗚～批次儲存失敗：${e.message}`);
     }
   }
 
   // 批次儲存：只存其中一筆（valid 索引）
   if (data.startsWith("svone|")) {
+    const idx = parseInt(data.split("|")[1]);
+    const msgText = ctx.callbackQuery.message.text || ctx.callbackQuery.message.caption || "";
+    // 冪等守衛：確認訊息已被處理過 → 不重複存檔、不誤報失敗
+    if (!/BATCH_DATA:/.test(msgText)) return answerCb("喵～這個確認已處理過了喵");
     try {
-      const idx = parseInt(data.split("|")[1]);
-      const msgText = ctx.callbackQuery.message.text || ctx.callbackQuery.message.caption || "";
       const items = extractBatchDataFromMessage(msgText);
       if (!Number.isInteger(idx) || idx < 0 || idx >= items.length) {
         return answerCb("喵～索引無效");
       }
       await addTodosBatch(env, userId, [items[idx]]);
-      return ctx.editMessageText(`✅ 喵～已儲存第 ${idx + 1} 筆：<b>${escapeHtml(items[idx].task)}</b>`, { parse_mode: "HTML" });
+      return editMsg(`✅ 喵～已儲存第 ${idx + 1} 筆：<b>${escapeHtml(items[idx].task)}</b>`, { parse_mode: "HTML" });
     } catch (e) {
       console.error("[svone] error:", e);
-      return ctx.editMessageText(`❌ 喵嗚～儲存失敗：${e.message}`);
+      return editMsg(`❌ 喵嗚～儲存失敗：${e.message}`);
     }
   }
 
@@ -927,32 +946,36 @@ async function handleCallbackQuery(ctx, env) {
   }
 
   if (data === "emsvall") {
+    const msgText = ctx.callbackQuery.message.text || ctx.callbackQuery.message.caption || "";
+    // 冪等守衛：確認訊息已被處理過 → 不重複存檔、不誤報失敗
+    if (!/EMAIL_BATCH_DATA:/.test(msgText)) return answerCb("喵～這個確認已處理過了喵");
     try {
-      const msgText = ctx.callbackQuery.message.text || ctx.callbackQuery.message.caption || "";
       const items = extractEmailBatchData(msgText);
       if (!items.length) return answerCb("喵～沒有可儲存的待辦");
       await addTodosBatch(env, userId, items);
       const names = items.map((t, i) => `${i + 1}. ${t.task}`).join("\n");
-      return ctx.editMessageText(`✅ 喵～已把信件待辦儲存 ${items.length} 筆：\n${names}`.slice(0, 3500));
+      return editMsg(`✅ 喵～已把信件待辦儲存 ${items.length} 筆：\n${names}`.slice(0, 3500));
     } catch (e) {
       console.error("[emsvall] error:", e);
-      return ctx.editMessageText(`❌ 喵嗚～信件待辦批次儲存失敗：${e.message}`);
+      return editMsg(`❌ 喵嗚～信件待辦批次儲存失敗：${e.message}`);
     }
   }
 
   if (data.startsWith("emsvone|")) {
+    const idx = parseInt(data.split("|")[1]);
+    const msgText = ctx.callbackQuery.message.text || ctx.callbackQuery.message.caption || "";
+    // 冪等守衛：確認訊息已被處理過 → 不重複存檔、不誤報失敗
+    if (!/EMAIL_BATCH_DATA:/.test(msgText)) return answerCb("喵～這個確認已處理過了喵");
     try {
-      const idx = parseInt(data.split("|")[1]);
-      const msgText = ctx.callbackQuery.message.text || ctx.callbackQuery.message.caption || "";
       const items = extractEmailBatchData(msgText);
       if (!Number.isInteger(idx) || idx < 0 || idx >= items.length) {
         return answerCb("喵～索引無效");
       }
       await addTodosBatch(env, userId, [items[idx]]);
-      return ctx.editMessageText(`✅ 喵～已儲存信件待辦 第 ${idx + 1} 筆：<b>${items[idx].task}</b>`, { parse_mode: "HTML" });
+      return editMsg(`✅ 喵～已儲存信件待辦 第 ${idx + 1} 筆：<b>${items[idx].task}</b>`, { parse_mode: "HTML" });
     } catch (e) {
       console.error("[emsvone] error:", e);
-      return ctx.editMessageText(`❌ 喵嗚～信件待辦儲存失敗：${e.message}`);
+      return editMsg(`❌ 喵嗚～信件待辦儲存失敗：${e.message}`);
     }
   }
 
@@ -987,7 +1010,7 @@ async function handleCallbackQuery(ctx, env) {
     await answerCb("喵～正在重新分析...");
 
     // Edit the message to show processing status
-    await ctx.editMessageText("🤖 喵～正在重新分析您的請求...");
+    await editMsg("🤖 喵～正在重新分析您的請求...");
 
     // Process the task content again with AI
     return await processTaskWithAI(ctx, env, taskContent, true);
@@ -1000,7 +1023,7 @@ async function handleCallbackQuery(ctx, env) {
     const end = parts[2] ? parseInt(parts[2]) : null;
 
     const results = await getTodos(env, userId, 0);
-    if (!results.length) return ctx.editMessageText("😿 喵～目前沒有待辦事項呢～");
+    if (!results.length) return editMsg("😿 喵～目前沒有待辦事項呢～");
 
     // 進入管理模式就重設勾選狀態
     await savePendingDeleteIds(env, userId, [], `mg`).catch(() => {});
@@ -1014,7 +1037,7 @@ async function handleCallbackQuery(ctx, env) {
       });
     }
 
-    if (!filtered.length) return ctx.editMessageText("😿 喵～該範圍沒有待辦事項呢～");
+    if (!filtered.length) return editMsg("😿 喵～該範圍沒有待辦事項呢～");
 
     // 排序：先發生的在前面，無期限(-1)放最後
     filtered.sort((a, b) => {
@@ -1042,7 +1065,7 @@ async function handleCallbackQuery(ctx, env) {
       // 舊版照片訊息上的管理喵：照片不能就地編輯成文字，改發一則新訊息
       return ctx.reply(manageText, { parse_mode: "HTML", reply_markup: kb });
     }
-    return ctx.editMessageText(manageText, { parse_mode: "HTML", reply_markup: kb });
+    return editMsg(manageText, { parse_mode: "HTML", reply_markup: kb });
   }
 
   // 範圍管理模式的勾選邏輯
@@ -1084,7 +1107,7 @@ async function handleCallbackQuery(ctx, env) {
     });
     kb.text("❌ 關閉", "cancel").text(`🗑️ 確認刪除 (${sSet.size})`, `conf_del_f|${start || 0}|${end || 0}`).text(`✅ 標完成 (${sSet.size})`, `conf_done_f|${start || 0}|${end || 0}`).row();
 
-    await ctx.editMessageText("🗑️ <b>管理喵～</b>\n請勾選要處理的任務：", { parse_mode: "HTML", reply_markup: kb });
+    await editMsg("🗑️ <b>管理喵～</b>\n請勾選要處理的任務：", { parse_mode: "HTML", reply_markup: kb });
   }
 
   // 範圍管理模式的確認刪除
@@ -1097,7 +1120,7 @@ async function handleCallbackQuery(ctx, env) {
 
     await deleteTodosByIds(env, ids, userId);
     await clearPendingDelete(env, userId).catch(() => {});
-    await ctx.editMessageText(`🗑️ 喵～已刪除 ${ids.length} 個任務！`);
+    await editMsg(`🗑️ 喵～已刪除 ${ids.length} 個任務！`);
   }
 
   // 管理模式勾選 -> 標完成（進 /history，不刪資料）
@@ -1106,7 +1129,7 @@ async function handleCallbackQuery(ctx, env) {
     if (!ids.length) return answerCb("喵～未選擇任何任務");
     await markTodosDone(env, ids, userId);
     await clearPendingDelete(env, userId).catch(() => {});
-    await ctx.editMessageText(`✅ 已標完成 ${ids.length} 筆喵！/history 裡找得到～`);
+    await editMsg(`✅ 已標完成 ${ids.length} 筆喵！/history 裡找得到～`);
   }
 
   // 提醒訊息「✅ 做完了」：標完成（進 /history）並移除按鈕
@@ -1163,7 +1186,7 @@ async function handleCallbackQuery(ctx, env) {
   // 管理模式 - 主選單（全局）
   if (data === "manage_mode") {
     const results = await getTodos(env, userId, 0);
-    if (!results.length) return ctx.editMessageText("😿 喵～目前沒有待辦事項呢～");
+    if (!results.length) return editMsg("😿 喵～目前沒有待辦事項呢～");
 
     const kb = new InlineKeyboard();
     kb.text("📋 全部任務", "manage_all|").row();
@@ -1171,13 +1194,13 @@ async function handleCallbackQuery(ctx, env) {
     kb.text("🔄 按規則篩選", "manage_rule|").row();
     kb.text("❌ 關閉", "cancel");
 
-    await ctx.editMessageText("🗑️ <b>管理喵～</b>\n請選擇篩選方式：", { parse_mode: "HTML", reply_markup: kb });
+    await editMsg("🗑️ <b>管理喵～</b>\n請選擇篩選方式：", { parse_mode: "HTML", reply_markup: kb });
   }
 
   // 管理模式 - 全部任務
   if (data === "manage_all|") {
     const results = await getTodos(env, userId, 0);
-    if (!results.length) return ctx.editMessageText("😿 喵～目前沒有待辦事項呢～");
+    if (!results.length) return editMsg("😿 喵～目前沒有待辦事項呢～");
 
     // 進入管理模式就重設勾選狀態
     await savePendingDeleteIds(env, userId, [], `all`).catch(() => {});
@@ -1203,7 +1226,7 @@ async function handleCallbackQuery(ctx, env) {
     kb.text("⬅️ 返回", "manage_mode").text("🗑️ 刪除選取", "conf_del_a|").row();
     kb.text("❌ 關閉", "cancel");
 
-    await ctx.editMessageText("📋 <b>全部任務喵～</b>\n請勾選要刪除的任務：", { parse_mode: "HTML", reply_markup: kb });
+    await editMsg("📋 <b>全部任務喵～</b>\n請勾選要刪除的任務：", { parse_mode: "HTML", reply_markup: kb });
   }
 
   // 全部任務視圖下的勾選邏輯 (Toggle with All context)
@@ -1230,7 +1253,7 @@ async function handleCallbackQuery(ctx, env) {
       kb.text("⬅️ 返回", "manage_mode").text(`🗑️ 確認刪除 (${sSet.size})`, "conf_del_a|").row();
       kb.text("❌ 關閉", "cancel");
 
-      await ctx.editMessageText("📋 <b>全部任務喵～</b>\n請勾選要刪除的任務：", { parse_mode: "HTML", reply_markup: kb });
+      await editMsg("📋 <b>全部任務喵～</b>\n請勾選要刪除的任務：", { parse_mode: "HTML", reply_markup: kb });
   }
 
   // 全部任務視圖下的確認刪除
@@ -1240,13 +1263,13 @@ async function handleCallbackQuery(ctx, env) {
 
       await deleteTodosByIds(env, ids, userId);
       await clearPendingDelete(env, userId).catch(() => {});
-      await ctx.editMessageText(`🗑️ 喵～已刪除 ${ids.length} 個任務！`);
+      await editMsg(`🗑️ 喵～已刪除 ${ids.length} 個任務！`);
   }
 
   // 管理模式 - 按日期篩選
   if (data === "manage_date|") {
     const results = await getTodos(env, userId, 0);
-    if (!results.length) return ctx.editMessageText("😿 喵～目前沒有待辦事項呢～");
+    if (!results.length) return editMsg("😿 喵～目前沒有待辦事項呢～");
 
     // 進入管理模式就重設勾選狀態
     await savePendingDeleteIds(env, userId, [], `date`).catch(() => {});
@@ -1270,7 +1293,7 @@ async function handleCallbackQuery(ctx, env) {
     });
     kb.text("⬅️ 返回", "manage_mode").text("❌ 關閉", "cancel");
 
-    await ctx.editMessageText("📅 <b>按日期篩選喵～</b>\n請選擇日期：", { parse_mode: "HTML", reply_markup: kb });
+    await editMsg("📅 <b>按日期篩選喵～</b>\n請選擇日期：", { parse_mode: "HTML", reply_markup: kb });
   }
 
   // 管理模式 - 顯示特定日期的任務
@@ -1289,7 +1312,7 @@ async function handleCallbackQuery(ctx, env) {
     });
 
     if (!filtered.length) {
-      return ctx.editMessageText("😿 喵～該日期無任務。", { reply_markup: new InlineKeyboard().text("⬅️ 返回", "manage_date|") });
+      return editMsg("😿 喵～該日期無任務。", { reply_markup: new InlineKeyboard().text("⬅️ 返回", "manage_date|") });
     }
 
     // 排序
@@ -1314,7 +1337,7 @@ async function handleCallbackQuery(ctx, env) {
     kb.text("⬅️ 返回", "manage_date|").text("🗑️ 刪除選取", `conf_del_d|${dateKey}`).row();
     kb.text("❌ 關閉", "cancel");
 
-    await ctx.editMessageText(`📅 <b>${dateKey} 的任務喵～</b>\n請勾選要刪除的任務：`, { parse_mode: "HTML", reply_markup: kb });
+    await editMsg(`📅 <b>${dateKey} 的任務喵～</b>\n請勾選要刪除的任務：`, { parse_mode: "HTML", reply_markup: kb });
   }
 
   // 日期視圖下的勾選邏輯 (Toggle with Date context)
@@ -1354,7 +1377,7 @@ async function handleCallbackQuery(ctx, env) {
       kb.text("⬅️ 返回", "manage_date|").text(`🗑️ 確認刪除 (${sSet.size})`, `conf_del_d|${dateKey}`).row();
       kb.text("❌ 關閉", "cancel");
 
-      await ctx.editMessageText(`📅 <b>${dateKey} 的任務喵～</b>\n請勾選要刪除的任務：`, { parse_mode: "HTML", reply_markup: kb });
+      await editMsg(`📅 <b>${dateKey} 的任務喵～</b>\n請勾選要刪除的任務：`, { parse_mode: "HTML", reply_markup: kb });
   }
 
   // 日期視圖下的確認刪除
@@ -1369,13 +1392,13 @@ async function handleCallbackQuery(ctx, env) {
 
       await deleteTodosByIds(env, ids, userId);
       await clearPendingDelete(env, userId).catch(() => {});
-      await ctx.editMessageText(`🗑️ 喵～已刪除 ${ids.length} 個任務！`);
+      await editMsg(`🗑️ 喵～已刪除 ${ids.length} 個任務！`);
   }
 
   // 管理模式 - 按規則篩選
   if (data === "manage_rule|") {
     const results = await getTodos(env, userId, 0);
-    if (!results.length) return ctx.editMessageText("😿 喵～目前沒有待辦事項呢～");
+    if (!results.length) return editMsg("😿 喵～目前沒有待辦事項呢～");
 
     // 進入管理模式就重設勾選狀態
     await savePendingDeleteIds(env, userId, [], `rule`).catch(() => {});
@@ -1408,7 +1431,7 @@ async function handleCallbackQuery(ctx, env) {
     });
     kb.text("⬅️ 返回", "manage_mode").text("❌ 關閉", "cancel");
 
-    await ctx.editMessageText("🔄 <b>按規則篩選喵～</b>\n請選擇規則類型：", { parse_mode: "HTML", reply_markup: kb });
+    await editMsg("🔄 <b>按規則篩選喵～</b>\n請選擇規則類型：", { parse_mode: "HTML", reply_markup: kb });
   }
 
   // 管理模式 - 顯示特定規則的任務
@@ -1432,7 +1455,7 @@ async function handleCallbackQuery(ctx, env) {
     });
 
     if (!filtered.length) {
-      return ctx.editMessageText("😿 喵～該規則無任務。", { reply_markup: new InlineKeyboard().text("⬅️ 返回", "manage_rule|") });
+      return editMsg("😿 喵～該規則無任務。", { reply_markup: new InlineKeyboard().text("⬅️ 返回", "manage_rule|") });
     }
 
     // 排序
@@ -1463,7 +1486,7 @@ async function handleCallbackQuery(ctx, env) {
     }
     kb.text("⬅️ 返回", "manage_rule|").text("❌ 關閉", "cancel");
 
-    await ctx.editMessageText(`🔄 <b>${ruleKey}任務喵～</b>\n請選擇操作：`, { parse_mode: "HTML", reply_markup: kb });
+    await editMsg(`🔄 <b>${ruleKey}任務喵～</b>\n請選擇操作：`, { parse_mode: "HTML", reply_markup: kb });
   }
 
   // 規則視圖下的勾選邏輯 (Toggle with Rule context)
@@ -1514,7 +1537,7 @@ async function handleCallbackQuery(ctx, env) {
       }
       kb.text("⬅️ 返回", "manage_rule|").text("❌ 關閉", "cancel");
 
-      await ctx.editMessageText(`🔄 <b>${ruleKey}任務喵～</b>\n請勾選要刪除的任務：`, { parse_mode: "HTML", reply_markup: kb });
+      await editMsg(`🔄 <b>${ruleKey}任務喵～</b>\n請勾選要刪除的任務：`, { parse_mode: "HTML", reply_markup: kb });
   }
 
   // 刪除此時間點（針對週期性任務）
@@ -1532,7 +1555,7 @@ async function handleCallbackQuery(ctx, env) {
     // 只刪除選中的任務（單次刪除，不影響週期規則）
     await deleteTodosByIds(env, selectedIds, userId);
     await clearPendingDelete(env, userId).catch(() => {});
-    await ctx.editMessageText(`🗑️ 喵～已刪除 ${selectedIds.length} 個任務（僅此時間點）！`, { parse_mode: "HTML" });
+    await editMsg(`🗑️ 喵～已刪除 ${selectedIds.length} 個任務（僅此時間點）！`, { parse_mode: "HTML" });
   }
 
   // 刪除整個規則（針對週期性任務）
@@ -1556,13 +1579,13 @@ async function handleCallbackQuery(ctx, env) {
     if (!rulesToDelete.length) {
       // 如果沒有週期規則，就只刪除選中的
       await deleteTodosByIds(env, selectedIds, userId);
-      await ctx.editMessageText(`🗑️ 喵～已刪除 ${selectedIds.length} 個任務！`, { parse_mode: "HTML" });
+      await editMsg(`🗑️ 喵～已刪除 ${selectedIds.length} 個任務！`, { parse_mode: "HTML" });
     } else {
       // 刪除所有符合這些規則的任務
       const tasksWithSameRule = results.filter(t => rulesToDelete.includes(t.cron_rule));
       const idsToDelete = tasksWithSameRule.map(t => t.id);
       await deleteTodosByIds(env, idsToDelete, userId);
-      await ctx.editMessageText(`🗑️ 喵～已刪除 ${idsToDelete.length} 個任務（整個規則）！`, { parse_mode: "HTML" });
+      await editMsg(`🗑️ 喵～已刪除 ${idsToDelete.length} 個任務（整個規則）！`, { parse_mode: "HTML" });
     }
     await clearPendingDelete(env, userId).catch(() => {});
   }
@@ -1578,7 +1601,7 @@ async function handleCallbackQuery(ctx, env) {
 
       await deleteTodosByIds(env, ids, userId);
       await clearPendingDelete(env, userId).catch(() => {});
-      await ctx.editMessageText(`🗑️ 喵～已刪除 ${ids.length} 個任務！`);
+      await editMsg(`🗑️ 喵～已刪除 ${ids.length} 個任務！`);
   }
 
   // 勾選邏輯 (Toggle)
@@ -1594,7 +1617,7 @@ async function handleCallbackQuery(ctx, env) {
       results.slice(0, 97).forEach(t => kb.text(`${sSet.has(t.id.toString())?"✅":"⬜️"} ${t.task}`, `tog|${t.id}`).row());
       kb.text("❌ 關閉", "cancel").text(`🗑️ 確認刪除 (${sSet.size})`, "conf_del|r");
 
-      await ctx.editMessageText("喵～請勾選要刪除的任務：", { reply_markup: kb });
+      await editMsg("喵～請勾選要刪除的任務：", { reply_markup: kb });
   }
 
   // 確認刪除
@@ -1608,7 +1631,7 @@ async function handleCallbackQuery(ctx, env) {
 
       await deleteTodosByIds(env, ids, userId);
       await clearPendingDelete(env, userId).catch(() => {});
-      await ctx.editMessageText(`🗑️ 喵～已刪除 ${ids.length} 個任務！`);
+      await editMsg(`🗑️ 喵～已刪除 ${ids.length} 個任務！`);
   }
 }
 
