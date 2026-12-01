@@ -60,6 +60,18 @@ async function initDatabase(env) {
   } catch (e) {
     console.error("pending_delete 初始化失敗:", e.message);
   }
+
+  // Telegram update 去重（webhook 回應慢時 Telegram 會重送同一筆，避免重複存檔）
+  try {
+    await env.DB.prepare(`
+      CREATE TABLE IF NOT EXISTS processed_updates (
+        update_id INTEGER PRIMARY KEY,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      )
+    `).run();
+  } catch (e) {
+    console.error("processed_updates 初始化失敗:", e.message);
+  }
 }
 
 // --- email_state 操作 ---
@@ -228,6 +240,38 @@ async function clearPendingDelete(env, userId) {
   }
 }
 
+// --- Telegram update 去重 ---
+// 回傳 true = 第一次看到這筆 update（照常處理）；false = 重複 update（直接回 200 跳過）。
+// INSERT OR IGNORE 本身是原子的：兩個併發請求只會有一個 changes=1。
+// 任何異常都 fail-open（回 true）——去重表掛掉不該讓正常訊息被吃掉。
+async function claimUpdate(env, updateId) {
+  const id = Number(updateId);
+  if (!Number.isInteger(id)) return true;
+  try {
+    const res = await env.DB.prepare("INSERT OR IGNORE INTO processed_updates (update_id) VALUES (?)").bind(id).run();
+    const changes = res?.meta?.changes;
+    if (typeof changes === "number") {
+      if (changes === 0) console.log(`[dedupe] 重複 update_id=${id}，略過`);
+      return changes > 0;
+    }
+    return true; // 拿不到 changes 時放行（寧可重複也不要漏訊）
+  } catch (e) {
+    console.error("[dedupe] claimUpdate 失敗(放行):", e?.message || e);
+    return true;
+  }
+}
+
+// 清掉 1 天前的去重紀錄（cron 每 2 分鐘跑，表不會無限長）
+async function cleanupProcessedUpdates(env) {
+  try {
+    const res = await env.DB.prepare("DELETE FROM processed_updates WHERE created_at < datetime('now', '-1 day')").run();
+    const n = res?.meta?.changes;
+    if (typeof n === "number" && n > 0) console.log(`[dedupe] 清除 ${n} 筆舊 update_id`);
+  } catch (e) {
+    console.error("[dedupe] cleanupProcessedUpdates 失敗:", e?.message || e);
+  }
+}
+
 // 標完成（批次、限本人）：status 2（已提醒待確認）或 0 -> 1（進 /history）
 async function markTodosDone(env, ids, userId) {
   let n = 0;
@@ -267,5 +311,7 @@ export {
   saveReportState,
   getPendingDeleteIds,
   savePendingDeleteIds,
-  clearPendingDelete
+  clearPendingDelete,
+  claimUpdate,
+  cleanupProcessedUpdates
 };

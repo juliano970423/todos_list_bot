@@ -1,5 +1,5 @@
 import { Bot, InlineKeyboard } from "grammy";
-import { initDatabase } from "./db.js";
+import { initDatabase, claimUpdate, cleanupProcessedUpdates } from "./db.js";
 import { handleMessage, handleCallbackQuery } from "./router.js";
 import { processScheduledReminders, isMessageNotModified, logSendError } from "./task.js";
 import { handleEmailNow, handleEmailStatus, handleEmailRaw, runEmailDigest } from "./email_digest.js";
@@ -131,6 +131,13 @@ export default {
     } catch (e) {
       return new Response("OK");
     }
+
+    // Telegram 重送防護：AI 解析慢（10-30 秒）時 Telegram 可能併發重送同一筆 update，
+    // 同一 update_id 只處理一次；重複直接回 200（不是錯誤，不需要重試）。
+    if (update && !(await claimUpdate(env, update.update_id))) {
+      return new Response("OK");
+    }
+
     await bot.handleUpdate(update);
     return new Response("OK");
   },
@@ -141,6 +148,8 @@ export default {
     // 表不存在時 getReportState 會回 ""、saveReportState 靜默失敗，
     // 導致每日彙整每個 tick 都重發（09:00-21:00 可灌數百則）——必須先建表。
     await initDatabase(env);
+    // update 去重表清理（best-effort，失敗不影響提醒/摘要）
+    await cleanupProcessedUpdates(env);
     const bot = new Bot(env.BOT_TOKEN);
     await processScheduledReminders(bot, env);
 
