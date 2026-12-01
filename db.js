@@ -215,6 +215,24 @@ async function getPendingDeleteIds(env, userId) {
   }
 }
 
+// 一次取勾選清單 + context（進入管理模式時把來源清單的 range/照片/label 存在 context，
+// 刪除/標完成後就能直接重畫原本那份清單）
+async function getPendingDeleteState(env, userId) {
+  try {
+    const row = await env.DB.prepare("SELECT ids, context FROM pending_delete WHERE user_id = ?").bind(userId).first();
+    if (!row) return { ids: [], context: "" };
+    let arr = [];
+    try { arr = JSON.parse(row.ids || "[]"); } catch { arr = []; }
+    return {
+      ids: Array.isArray(arr) ? arr.map(String) : [],
+      context: row.context || "",
+    };
+  } catch (e) {
+    console.error("[pendingDelete] 讀取失敗(回空狀態):", e?.message || e);
+    return { ids: [], context: "" };
+  }
+}
+
 async function savePendingDeleteIds(env, userId, ids, context = "") {
   const arr = Array.isArray(ids) ? ids.map(String) : [];
   try {
@@ -310,6 +328,7 @@ export {
   getReportState,
   saveReportState,
   getPendingDeleteIds,
+  getPendingDeleteState,
   savePendingDeleteIds,
   clearPendingDelete,
   claimUpdate,

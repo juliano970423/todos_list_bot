@@ -1,6 +1,6 @@
 // task.js - 任務處理模組
 import { InlineKeyboard, InputFile } from "grammy";
-import { formatTimestampToTaipeiTime, formatDateSmart, formatDateTimeSmart, formatShortDateSmart, TAIPEI_OFFSET, getTodayRangeTaipei, getNowTaipei, getMorningReportRangeTaipei, getEveningReportRangeTaipei } from "./time.js";
+import { formatDateSmart, formatDateTimeSmart, formatShortDateSmart, TAIPEI_OFFSET, getTodayRangeTaipei, getNowTaipei, getMorningReportRangeTaipei, getEveningReportRangeTaipei } from "./time.js";
 import { addTodo, getTodos, getTodosByTimeRange, addHistory, updateCronTodoNextTime, getReportState, saveReportState } from "./db.js";
 import { calculateNext } from "./time.js";
 import { generateSchedulePng } from "./image.js";
@@ -130,7 +130,9 @@ async function renderList(ctx, env, label, startTs = null, endTs = null, aiResul
 
     return await ctx.reply(msg, {
       parse_mode: "HTML",
-      reply_markup: new InlineKeyboard().text("🗑️ 管理喵", "mg|0|0")
+      // 例行清單走管理模式（全部/日期/規則），不要用 mg|0|0——那會列出所有任務、
+      // 且刪除後會誤把清單重畫成「今天」的範圍
+      reply_markup: new InlineKeyboard().text("🗑️ 管理喵", "manage_mode")
     });
   }
 
@@ -188,28 +190,11 @@ async function buildListView(env, userId, label, start, end, aiResult, results) 
   filtered.sort((a, b) => compareTasksByPriority(a, b, (t) => effTs.get(t.id)));
 
   let msg = `📋 <b>${escapeHtml(label)} 任務清單喵～</b>\n`;
+  // 清單文字與圖片共用同一份時間字串（避免圖上有日期、字沒日期這種不一致）
+  const timeTexts = [];
   filtered.forEach((t, i) => {
-    let timeDisplay = "";
-
-    if (t.cron_rule) {
-      const showTs = effTs.get(t.id);
-      if (showTs > 0) {
-        if (t.all_day) {
-          timeDisplay = formatDateSmart(showTs) + " (全天)" + ` (${translateRule(t.cron_rule)})`;
-        } else {
-          timeDisplay = formatDateTimeSmart(showTs) + ` (${translateRule(t.cron_rule)})`;
-        }
-      } else {
-        timeDisplay = `🔄 ${translateRule(t.cron_rule)}`;
-      }
-    } else if (t.all_day) {
-      timeDisplay = "☀️ " + formatDateSmart(t.remind_at) + " (全天)";
-    } else if (t.remind_at !== -1) {
-      timeDisplay = formatDateTimeSmart(t.remind_at);
-    } else {
-      timeDisplay = "無期限";
-    }
-
+    const timeDisplay = formatTaskTimeDisplay(t, effTs.get(t.id));
+    timeTexts.push(timeDisplay);
     msg += `${i + 1}. ${getTaskTier(t.task) === 0 ? "📌 " : ""}[${timeDisplay}] ${escapeHtml(t.task)}\n`;
   });
 
@@ -254,6 +239,7 @@ async function buildListView(env, userId, label, start, end, aiResult, results) 
       title: label,
       dateStr: dateRange.length ? `${dateRange[0]}${dateRange.length > 1 ? ' ~ ' + dateRange[1] : ''}` : '',
       type: 'list',
+      timeTexts,
     });
     console.log(`[renderList] PNG 產生成功, ${png.byteLength} bytes`);
   } catch (e) {
@@ -279,8 +265,8 @@ async function buildListView(env, userId, label, start, end, aiResult, results) 
 function buildListKb(filtered, start, end, label, photoMsgId, canDone) {
   const kb = new InlineKeyboard();
   const pid = photoMsgId || 0;
+  const enc = new TextEncoder();
   if (canDone && filtered.length <= 10) {
-    const enc = new TextEncoder();
     const fits = filtered.every(t => enc.encode(`doneone|${t.id}|${start}|${end}|${label}|${pid}`).length <= 64);
     if (fits) {
       for (let i = 0; i < filtered.length; i += 2) {
@@ -290,7 +276,11 @@ function buildListKb(filtered, start, end, label, photoMsgId, canDone) {
       }
     }
   }
-  kb.text("🗑️ 管理喵", `mg|${start}|${end}`);
+  // 管理喵 callback 帶範圍＋照片 id＋label：刪除/標完成後才能就地重畫同一份清單
+  // label 用 encodeURIComponent（可含 | 等字元）；超過 64 bytes 就省略（handler 用預設 label）
+  const mgBase = `mg|${start}|${end}|${pid}`;
+  const mgFull = `${mgBase}|${encodeURIComponent(label || "任務清單")}`;
+  kb.text("🗑️ 管理喵", enc.encode(mgFull).length <= 64 ? mgFull : mgBase);
   return kb;
 }
 
@@ -374,6 +364,24 @@ function formatDateStr(ts) {
   return formatShortDateSmart(ts);
 }
 
+// 任務時間顯示的「唯一來源」：清單文字／清單圖片／每日報表／例行清單／確認訊息共用。
+// effTs = 顯示用有效時間（週期任務傳範圍內下次發生日；省略則用 remind_at）。
+// 格式：11/30 (全天)／11/30 20:00／11/30 (全天) (每週五)／無期限
+function formatTaskTimeDisplay(todo, effTs) {
+  const ts = Number.isFinite(effTs) ? effTs : todo?.remind_at;
+  if (!todo) return "無期限";
+  if (todo.cron_rule) {
+    if (ts > 0) {
+      const base = todo.all_day ? `${formatDateSmart(ts)} (全天)` : formatDateTimeSmart(ts);
+      return `${base} (${translateRule(todo.cron_rule)})`;
+    }
+    return `🔄 ${translateRule(todo.cron_rule)}`;
+  }
+  if (ts === -1 || ts === null || ts === undefined) return "無期限";
+  if (todo.all_day) return `${formatDateSmart(ts)} (全天)`;
+  return formatDateTimeSmart(ts);
+}
+
 // --- 5. 渲染歷史 (History) ---
 async function renderHistory(ctx, env, label, startTs = null, endTs = null) {
   const userId = ctx.from.id.toString();
@@ -398,14 +406,10 @@ async function renderHistory(ctx, env, label, startTs = null, endTs = null) {
   results.sort((a, b) => b.remind_at - a.remind_at);
   results = results.slice(0, 15); // 限制顯示 15 筆
   results.forEach((t, i) => {
-    let timeStr;
-    if (t.all_day) {
-      timeStr = formatDateSmart(t.remind_at) + " (全天)";
-    } else {
-      timeStr = formatDateTimeSmart(t.remind_at);
-    }
+    const timeStr = formatTaskTimeDisplay(t, t.remind_at);
     msg += `${i+1}. [${timeStr}] ✅ ${escapeHtml(t.task)}\n`;
   });
+  const historyTimeTexts = results.map((t) => formatTaskTimeDisplay(t, t.remind_at));
 
   // 產生圖片並發送
   const dateRange = [];
@@ -423,6 +427,7 @@ async function renderHistory(ctx, env, label, startTs = null, endTs = null) {
       title: label,
       dateStr: dateRange.length ? `${dateRange[0]}${dateRange.length > 1 ? ' ~ ' + dateRange[1] : ''}` : '',
       type: 'history',
+      timeTexts: historyTimeTexts,
     });
     console.log(`[renderHistory] PNG 產生成功, ${png.byteLength} bytes`);
   } catch (e) {
@@ -606,17 +611,10 @@ function nextOccurrenceInRange(cronRule, baseTs, startTs, endTs) {
 
 // --- 6. 確認與儲存 (UI) ---
 async function sendConfirmation(ctx, state) {
-  let timeStr;
-  if (state.remindAt === -1) {
-    timeStr = "無時間限制喵";
-  } else if (state.allDay) {
-    // 對於全天任務，只顯示日期，不顯示具體時間
-    const date = new Date(state.remindAt * 1000);
-    timeStr = date.toLocaleString('zh-TW', {timeZone:'Asia/Taipei', year:'numeric', month:'numeric', day:'numeric'});
-    timeStr += " (全天)";
-  } else {
-    timeStr = formatTimestampToTaipeiTime(state.remindAt);
-  }
+  // 與清單/提醒共用同一格式（去秒、年份規則一致）；循環規則另外顯示，這裡不重複帶
+  const timeStr = state.remindAt === -1
+    ? "無時間限制喵"
+    : formatTaskTimeDisplay({ remind_at: state.remindAt, all_day: state.allDay, cron_rule: null }, state.remindAt);
 
   const ruleText = state.cronRule ? translateRule(state.cronRule) : "單次";
 
@@ -714,10 +712,14 @@ async function sendBatchConfirmation(ctx, items, opts = {}) {
   await ctx.reply(msg, { parse_mode: "HTML", reply_markup: kb });
 }
 
-// 提醒訊息的鍵盤：單次 ✅/還沒（rdone/rsnooze）；循環 ✅ 只回執（rdone2，不動排程狀態）
+// 提醒訊息的鍵盤：單次 ✅/還沒（rdone/rsnooze）；循環 ✅ 完成本次
+// （rdone2 帶「本次發生時間」→ 按下才寫 /history；排程本體 status 不動，下次照排程提醒）
 // 抽成獨立函式供單元測試——舊版循環任務直接 undefined，提醒訊息完全沒按鈕
 export function buildRemindKeyboard(todo) {
-  const kb = new InlineKeyboard().text("✅ 做完了", `rdone${todo.cron_rule ? "2" : ""}|${todo.id}`);
+  const doneCb = todo.cron_rule
+    ? `rdone2|${todo.id}|${todo.remind_at}`
+    : `rdone|${todo.id}`;
+  const kb = new InlineKeyboard().text("✅ 做完了", doneCb);
   if (!todo.cron_rule) kb.text("還沒", `rsnooze|${todo.id}`);
   return kb;
 }
@@ -758,11 +760,12 @@ async function processScheduledReminders(bot, env) {
 
       const isSingle = !todo.cron_rule;
       // 提醒附「做完了」按鈕：單次 = ✅ 標完成進歷史／還沒 = 侀眠到明天同一時刻；
-      // 循環 = ✅ 只回執（歷史在發送時已寫入，狀態不動，下次照排程提醒）
+      // 循環 = ✅ 完成本次（寫一筆 history，排程不動、下次照排程提醒）
       const remindKb = buildRemindKeyboard(todo);
 
       try {
-        await sendBotMessageHtml(bot.api, todo.user_id, `🔔 <b>提醒時間到！</b>\n👉 ${escapeHtml(todo.task)}`, remindKb ? { reply_markup: remindKb } : {});
+        const timeLine = formatTaskTimeDisplay(todo, todo.remind_at);
+        await sendBotMessageHtml(bot.api, todo.user_id, `🔔 <b>提醒時間到！</b>\n📅 ${escapeHtml(timeLine)}\n👉 ${escapeHtml(todo.task)}`, remindKb ? { reply_markup: remindKb } : {});
       } catch (e) {
         // 單筆發送失敗：不記錄/不推進（下個 tick 自動重試），也不中斷整輪
         logSendError("提醒", `發送 todo#${todo.id}`, e);
@@ -770,14 +773,12 @@ async function processScheduledReminders(bot, env) {
       }
 
       if (isSingle) {
-        // 單次任務 -> 記錄歷史 + 改為「已提醒待確認」(status=2)：
-        // 等使用者按 ✅ 做完了（status=1 進歷史）或 還沒（status=0 並推遲一天）才了結，
-        // 不再自動標完成——任務一直沒回應就會隔天出現在早報「昨日以前未完成」區塊，有按鈕可清。
-        await env.DB.prepare("INSERT INTO todos (user_id, task, remind_at, status) VALUES (?, ?, ?, 1)").bind(todo.user_id, todo.task, todo.remind_at).run();
+        // 單次任務 -> 只改「已提醒待確認」(status=2)。
+        // 完成紀錄等按下 ✅ 做完了 才寫（同時避免 /history 出現重複兩筆）。
         await env.DB.prepare("UPDATE todos SET status = 2 WHERE id = ?").bind(todo.id).run();
       } else {
-        // 循環任務 -> 記錄歷史 + 更新下次時間
-        await env.DB.prepare("INSERT INTO todos (user_id, task, remind_at, status) VALUES (?, ?, ?, 1)").bind(todo.user_id, todo.task, todo.remind_at).run();
+        // 循環任務 -> 只推進下次時間；本次完成紀錄等按下 ✅ 做完了 才寫。
+        // 不能把 status 打成 1——那會直接殺掉排程。
         const nextTs = calculateNext(todo.remind_at, todo.cron_rule);
         await env.DB.prepare("UPDATE todos SET remind_at = ? WHERE id = ?").bind(nextTs, todo.id).run();
       }
@@ -871,29 +872,18 @@ async function processDailyReports(bot, env, nowTaipei) {
         // 排序：考試/作業優先（tier 制），同 tier 照時間，無期限放最後
         filtered.sort((a, b) => compareTasksByPriority(a, b, (t) => effTs.get(t.id)));
 
+        const filteredTimeTexts = [];
         filtered.forEach((t, i) => {
-          let timeStr = '';
-          if (t.cron_rule) {
-            const showTs = effTs.get(t.id);
-            if (showTs > 0) {
-              timeStr = (t.all_day ? formatDateSmart(showTs) + " (全天)" : formatDateTimeSmart(showTs)) + ` (${translateRule(t.cron_rule)})`;
-            } else {
-              timeStr = `🔄 ${translateRule(t.cron_rule)}`;
-            }
-          } else if (t.all_day) {
-            timeStr = '☀️ ' + formatDateSmart(t.remind_at) + ' (全天)';
-          } else if (t.remind_at !== -1) {
-            timeStr = formatDateTimeSmart(t.remind_at);
-          } else {
-            timeStr = '無期限';
-          }
+          const timeStr = formatTaskTimeDisplay(t, effTs.get(t.id));
+          filteredTimeTexts.push(timeStr);
           msg += `${i + 1}. ${getTaskTier(t.task) === 0 ? "📌 " : ""}[${timeStr}] ${escapeHtml(t.task)}\n`;
         });
 
+        const overdueTimeTexts = overdueRows.map((t) => formatTaskTimeDisplay(t, t.remind_at));
         if (overdueRows.length > 0) {
           msg += `\n⚠️ <b>昨日以前未完成 (${overdueRows.length} 筆)</b>\n`;
           overdueRows.slice(0, 10).forEach((t, i) => {
-            msg += `${i + 1}. [${formatDateSmart(t.remind_at)}] ${escapeHtml(t.task)}\n`;
+            msg += `${i + 1}. [${overdueTimeTexts[i]}] ${escapeHtml(t.task)}\n`;
           });
           if (overdueRows.length > 10) msg += `…等共 ${overdueRows.length} 筆喵\n`;
         }
@@ -921,6 +911,7 @@ async function processDailyReports(bot, env, nowTaipei) {
               title: reportTitle,
               dateStr: dateStr,
               type: reportType,
+              timeTexts: filtered.length ? filteredTimeTexts : overdueTimeTexts,
             });
           } catch (genErr) {
             logSendError("每日報告", "PNG 產生", genErr);
@@ -972,19 +963,7 @@ async function renderRecurringTasks(ctx, env, tasks) {
 
   let msg = `📋 <b>例行性任務清單喵～</b>\n`;
   tasks.forEach((t, i) => {
-    let timeDisplay = "";
-
-    if (t.remind_at > 0) {
-      if (t.all_day) {
-        timeDisplay = formatDateSmart(t.remind_at) + " (全天)";
-      } else {
-        timeDisplay = formatDateTimeSmart(t.remind_at);
-      }
-      timeDisplay += ` (${translateRule(t.cron_rule)})`;
-    } else {
-      timeDisplay = `🔄 ${translateRule(t.cron_rule)}`;
-    }
-
+    const timeDisplay = formatTaskTimeDisplay(t, t.remind_at);
     msg += `${i+1}. [${timeDisplay}] ${escapeHtml(t.task)}\n`;
   });
 
@@ -1015,5 +994,6 @@ export {
   nextOccurrenceInRange,
   logSendError,
   isMessageNotModified,
-  safeEditMessageText
+  safeEditMessageText,
+  formatTaskTimeDisplay
 };

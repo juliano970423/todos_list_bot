@@ -140,42 +140,43 @@ function translateRule(rule) {
  * @returns {{ svg: string, width: number, height: number }}
  */
 function buildScheduleSvg(tasks, options = {}) {
-  const { title = '待辦事項', dateStr = '', type = 'list' } = options;
+  const { title = '待辦事項', dateStr = '', type = 'list', timeTexts: callerTimeTexts = null } = options;
 
   const isHistory = type === 'history';
 
-  // 準備任務資料（時間一律帶年）
-  const items = tasks.map((t) => {
-    let timeText = '';
-    if (t.cron_rule) {
-      timeText = `🔄 ${translateRule(t.cron_rule)}`;
-    } else if (t.all_day) {
-      timeText = `全天 ${formatDate(t.remind_at)}`;
-    } else if (t.remind_at && t.remind_at !== -1) {
-      timeText = formatDateTime(t.remind_at);
-    } else {
-      timeText = '無期限';
-    }
-
-    const statusIcon = isHistory ? '✅' : '•';
-    return { timeText, task: t.task, statusIcon };
-  });
-
-  // 計算 SVG 尺寸
   const padding = 32;
   const lineHeight = 36;
   const headerHeight = 80;
   const footerHeight = 40;
-  const maxCharsPerLine = 30; // 大約每行 30 個中文字
+
+  // 時間文字：優先用呼叫端傳入的（與清單文字同一來源），否則用內建規則。
+  // 週期任務的「下次發生日」只有呼叫端算得出來（需要查詢範圍），所以正式路徑一律會傳。
+  const rawTimeTexts = tasks.map((t, i) => {
+    if (Array.isArray(callerTimeTexts) && callerTimeTexts[i]) return callerTimeTexts[i];
+    if (t.cron_rule) return `🔄 ${translateRule(t.cron_rule)}`;
+    if (t.all_day) return `全天 ${formatDate(t.remind_at)}`;
+    if (t.remind_at && t.remind_at !== -1) return formatDateTime(t.remind_at);
+    return '無期限';
+  });
+
+  // 時間欄可能含日期（週期任務）→ 依最長時間標籤把畫布加寬，任務文字才不會被切掉
+  const maxTimeWidth = rawTimeTexts.reduce((m, s) => Math.max(m, stripEmoji(s).length * 13 + 16), 0);
+  const svgWidth = Math.max(400, padding * 2 + maxTimeWidth + 10 + 180);
+
+  // 每筆依「剩餘寬度」決定換行字數
+  const items = tasks.map((t, i) => {
+    const timeText = rawTimeTexts[i];
+    const timeWidth = stripEmoji(timeText).length * 13 + 16;
+    const taskX = padding + timeWidth + 10;
+    const charsPerLine = Math.max(6, Math.floor((svgWidth - taskX - padding) / 15));
+    const lines = Math.max(1, Math.ceil(t.task.length / charsPerLine));
+    return { timeText, timeWidth, taskX, charsPerLine, lines, task: t.task, statusIcon: isHistory ? '✅' : '•' };
+  });
+
   const contentHeight = items.length > 0
-    ? items.reduce((sum, item) => {
-        const taskLen = item.task.length;
-        const lines = Math.max(1, Math.ceil(taskLen / maxCharsPerLine));
-        return sum + lineHeight * lines;
-      }, 0)
+    ? items.reduce((sum, item) => sum + lineHeight * item.lines, 0)
     : lineHeight * 2;
 
-  const svgWidth = 400;
   const svgHeight = headerHeight + contentHeight + footerHeight + padding * 2;
 
   // 產生任務項目 HTML
@@ -191,11 +192,9 @@ function buildScheduleSvg(tasks, options = {}) {
     y += lineHeight * 2;
   } else {
     items.forEach((item, i) => {
-      const taskLen = item.task.length;
-      const lines = Math.max(1, Math.ceil(taskLen / maxCharsPerLine));
+      const { timeWidth, taskX, charsPerLine, lines } = item;
 
       // 時間標籤背景
-      const timeWidth = item.timeText.length * 13 + 16;
       itemsSvg += `
         <rect x="${padding}" y="${y - 12}" width="${timeWidth}" height="22" rx="4"
               fill="${isHistory ? '#e8f5e9' : '#e3f2fd'}" />
@@ -204,13 +203,10 @@ function buildScheduleSvg(tasks, options = {}) {
           ${escapeXml(stripEmoji(item.timeText))}
         </text>`;
 
-      // 任務名稱（可能換行）
-      const taskX = padding + timeWidth + 10;
-      const availableWidth = svgWidth - taskX - padding;
-
+      // 任務名稱（依剩餘寬度換行）
       for (let line = 0; line < lines; line++) {
-        const sliceStart = line * maxCharsPerLine;
-        const sliceEnd = Math.min((line + 1) * maxCharsPerLine, item.task.length);
+        const sliceStart = line * charsPerLine;
+        const sliceEnd = Math.min((line + 1) * charsPerLine, item.task.length);
         const lineText = item.task.slice(sliceStart, sliceEnd);
 
         itemsSvg += `

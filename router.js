@@ -3,7 +3,7 @@ import { Bot, InlineKeyboard } from "grammy";
 import * as chrono from "chrono-node";
 import { getTaskPrompt, getQueryPrompt, callAI, parseTimeLocally, parseQueryLocally, normalizeAIResult, looksLikeBatch } from "./ai.js";
 import { sendConfirmation, sendBatchConfirmation, decodeBatchPayload, renderList, refreshListView, renderHistory, renderRecurringTasks, escapeHtml, unescapeHtml, recurringMatchesRange, isMessageNotModified, safeEditMessageText } from "./task.js";
-import { addTodo, addTodosBatch, getTodos, deleteTodosByIds, getPendingDeleteIds, savePendingDeleteIds, clearPendingDelete, markTodosDone, snoozeTodo } from "./db.js";
+import { addTodo, addTodosBatch, getTodos, deleteTodosByIds, getPendingDeleteIds, getPendingDeleteState, savePendingDeleteIds, clearPendingDelete, markTodosDone, snoozeTodo } from "./db.js";
 import { TAIPEI_OFFSET, getTodayAndFutureRangeTaipei, getTodayRangeTaipei, getNowTaipei, localDateToUtcTs, formatShortDateSmart } from "./time.js";
 
 // ============================================
@@ -865,6 +865,36 @@ async function handleQuery(ctx, env, text, mode) {
   }
 }
 
+// 解析 pending_delete.context 裡存的「來源清單」資訊（mg:<start>|<end>|<pid>|<label>）
+// 進入管理模式時寫入；刪除/標完成後用它把原本的 list 訊息就地重畫
+function parseMgContext(context) {
+  if (!context || typeof context !== "string" || !context.startsWith("mg:")) return null;
+  const parts = context.slice(3).split("|");
+  const start = parseInt(parts[0]) || null;
+  const end = parseInt(parts[1]) || null;
+  const pid = parseInt(parts[2]) || null;
+  let label = "任務清單";
+  if (parts[3]) {
+    try { label = decodeURIComponent(parts[3]) || "任務清單"; } catch { label = "任務清單"; }
+  }
+  return { start, end, pid, label };
+}
+
+// 提醒訊息改成「任務（已完成）／（明天再提醒）」並移除按鈕
+async function markReminderDone(ctx, suffix) {
+  const orig = ctx.callbackQuery?.message?.text || "";
+  let taskHtml = "";
+  const m = orig.match(/👉\s*([\s\S]*)$/);
+  if (m) {
+    taskHtml = m[1].trim();
+  } else {
+    // 兼容更舊格式：去掉標頭與時間行
+    taskHtml = orig.replace(/^🔔\s*<b>提醒時間到！<\/b>\s*/i, "").replace(/^📅[^\n]*\n?/, "").trim();
+  }
+  const text = taskHtml ? `${taskHtml}（${suffix}）` : `✅ ${suffix}`;
+  await safeEditMessageText(ctx, text, { parse_mode: "HTML", reply_markup: { inline_keyboard: [] } });
+}
+
 // 處理回調查詢的路由
 async function handleCallbackQuery(ctx, env) {
   const data = ctx.callbackQuery.data;
@@ -1021,12 +1051,17 @@ async function handleCallbackQuery(ctx, env) {
     const parts = data.split("|");
     const start = parts[1] ? parseInt(parts[1]) : null;
     const end = parts[2] ? parseInt(parts[2]) : null;
+    const pid = parts[3] ? (parseInt(parts[3]) || null) : null;
+    let label = "任務清單";
+    if (parts[4]) {
+      try { label = decodeURIComponent(parts[4]) || "任務清單"; } catch { label = "任務清單"; }
+    }
 
     const results = await getTodos(env, userId, 0);
     if (!results.length) return editMsg("😿 喵～目前沒有待辦事項呢～");
 
-    // 進入管理模式就重設勾選狀態
-    await savePendingDeleteIds(env, userId, [], `mg`).catch(() => {});
+    // 進入管理模式就重設勾選狀態；同時記住來源清單（範圍/照片/label），刪除後才能就地重畫
+    await savePendingDeleteIds(env, userId, [], `mg:${start || 0}|${end || 0}|${pid || 0}|${encodeURIComponent(label)}`).catch(() => {});
 
     // 根據範圍篩選任務
     let filtered = results;
@@ -1078,9 +1113,11 @@ async function handleCallbackQuery(ctx, env) {
     // 勾選狀態存 DB（callback_data 上限 64 bytes，塞不下整串 id）
     // 兼容舊訊息：舊版把 id 清單藏在 parts[4]
     const legacyIds = parts[4] ? parts[4].split(",").filter(x => x) : [];
-    const sSet = new Set(legacyIds.length ? legacyIds : await getPendingDeleteIds(env, userId));
+    const st = await getPendingDeleteState(env, userId);
+    const sSet = new Set(legacyIds.length ? legacyIds : st.ids);
     sSet.has(tid) ? sSet.delete(tid) : sSet.add(tid);
-    await savePendingDeleteIds(env, userId, [...sSet], "mg").catch(() => {});
+    // 保留進入管理模式時存的來源清單資訊（不要覆蓋成 "mg"，否則刪除後不知道要重畫哪份清單）
+    await savePendingDeleteIds(env, userId, [...sSet], st.context || "mg").catch(() => {});
 
     const results = await getTodos(env, userId, 0);
 
@@ -1115,43 +1152,72 @@ async function handleCallbackQuery(ctx, env) {
     const parts = data.split("|");
     // 兼容舊訊息：舊版 ids 在 parts[3]；新版從 DB 取勾選清單
     const legacyIds = (parts[3] || "").split(",").filter(x => x);
-    const ids = legacyIds.length ? legacyIds : await getPendingDeleteIds(env, userId);
+    const st = await getPendingDeleteState(env, userId);
+    const ids = legacyIds.length ? legacyIds : st.ids;
     if (!ids.length) return answerCb("喵～未選擇任何任務");
 
     await deleteTodosByIds(env, ids, userId);
     await clearPendingDelete(env, userId).catch(() => {});
+    // 有記住來源清單 → 直接把原本的 list 訊息重畫（含上方照片），不用再 /list
+    const mgInfo = parseMgContext(st.context);
+    if (mgInfo) {
+      answerCb(`🗑️ 已刪除 ${ids.length} 筆`);
+      return await refreshListView(ctx, env, userId, mgInfo.label, mgInfo.start, mgInfo.end, mgInfo.pid);
+    }
     await editMsg(`🗑️ 喵～已刪除 ${ids.length} 個任務！`);
   }
 
   // 管理模式勾選 -> 標完成（進 /history，不刪資料）
   if (data.startsWith("conf_done_f|")) {
-    const ids = await getPendingDeleteIds(env, userId);
+    const st = await getPendingDeleteState(env, userId);
+    const ids = st.ids;
     if (!ids.length) return answerCb("喵～未選擇任何任務");
     await markTodosDone(env, ids, userId);
     await clearPendingDelete(env, userId).catch(() => {});
+    // 有記住來源清單 → 就地重畫（完成的任務會從清單消失）
+    const mgInfo = parseMgContext(st.context);
+    if (mgInfo) {
+      answerCb(`✅ 已標完成 ${ids.length} 筆`);
+      return await refreshListView(ctx, env, userId, mgInfo.label, mgInfo.start, mgInfo.end, mgInfo.pid);
+    }
     await editMsg(`✅ 已標完成 ${ids.length} 筆喵！/history 裡找得到～`);
   }
 
-  // 提醒訊息「✅ 做完了」：標完成（進 /history）並移除按鈕
+  // 提醒訊息「✅ 做完了」：標完成（進 /history）並把訊息改成「任務（已完成）」
   if (data.startsWith("rdone|")) {
     const tid = data.split("|")[1];
     await markTodosDone(env, [tid], userId);
-    await ctx.editMessageReplyMarkup().catch(() => {});
+    await markReminderDone(ctx, "已完成");
     return answerCb("✅ 已標完成喵！");
   }
 
-  // 循環任務提醒「✅ 做完了」：本次歷史在發送時已寫入，這裡只回執 + 移除按鈕。
-  // 不能走 rdone/markTodosDone——那會把 status 打成 1，循環排程直接被殺掉
+  // 循環任務提醒「✅ 做完了」：完成「本次」→ 以提醒時的發生時間寫一筆 history，
+  // 排程本體不動（status 保持 0、remind_at 已推進），下次照排程提醒。
+  // 不能走 markTodosDone——那會把 status 打成 1，循環排程直接被殺掉
   if (data.startsWith("rdone2|")) {
-    await ctx.editMessageReplyMarkup().catch(() => {});
-    return answerCb("✅ 已記錄喵（下次照排程提醒）");
+    const parts = data.split("|");
+    const tid = parts[1];
+    const occTs = parseInt(parts[2]) || Math.floor(Date.now() / 1000);
+    const row = await env.DB.prepare("SELECT task FROM todos WHERE id = ? AND user_id = ?").bind(tid, userId).first();
+    if (row) {
+      // NOT EXISTS 去重：舊訊息重按 / Telegram 重送都不會寫出第二筆
+      await env.DB.prepare(`
+        INSERT INTO todos (user_id, task, remind_at, status)
+        SELECT ?, ?, ?, 1
+        WHERE NOT EXISTS (
+          SELECT 1 FROM todos WHERE user_id = ? AND task = ? AND remind_at = ? AND status = 1
+        )
+      `).bind(userId, row.task, occTs, userId, row.task, occTs).run();
+    }
+    await markReminderDone(ctx, "已完成");
+    return answerCb("✅ 本次已標完成喵！");
   }
 
   // 提醒訊息「還沒」：侀眠，明天同一時刻再提醒（全日任務落明天 00:00 -> 9 點後照樣靜音規則）
   if (data.startsWith("rsnooze|")) {
     const tid = data.split("|")[1];
     await snoozeTodo(env, tid, userId);
-    await ctx.editMessageReplyMarkup().catch(() => {});
+    await markReminderDone(ctx, "明天再提醒");
     return answerCb("⏰ 好～明天這時候再提醒你喵");
   }
 
