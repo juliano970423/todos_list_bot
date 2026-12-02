@@ -1,5 +1,5 @@
 import { Bot, InlineKeyboard } from "grammy";
-import { initDatabase, claimUpdate, cleanupProcessedUpdates, logBotEvent, cleanupBotEvents } from "./db.js";
+import { initDatabase, claimUpdate, cleanupProcessedUpdates, logBotEvent, cleanupBotEvents, hasDigestRequest } from "./db.js";
 import { handleMessage, handleCallbackQuery } from "./router.js";
 import { processScheduledReminders, isMessageNotModified, logSendError } from "./task.js";
 import { handleEmailNow, handleEmailStatus, handleEmailRaw, runEmailDigest } from "./email_digest.js";
@@ -23,7 +23,7 @@ export default {
 `• <code>/history</code> - 查看完成紀錄\n` +
 `• <code>/list 例行</code> - 查看週期任務\n` +
 `• <code>/list 明天</code> / <code>/list 本週</code> - 範圍查詢\n` +
-`• <code>/email_now</code> 立即抓信產生摘要（Email Digest）\n• <code>/email_status</code> 查看信箱設定喵\n\n` +
+`• <code>/email_now</code> 排入摘要佇列（cron 接手，完成會更新訊息）\n• <code>/email_status</code> 查看信箱設定喵\n\n` +
 `完整說明請打 <code>/help</code> 喵～ 🐾`;
 
       await ctx.reply(startMessage, { parse_mode: "HTML" });
@@ -65,7 +65,8 @@ export default {
 • 日期格式：1月1號、Jan 1st
 
  <b>信箱摘要喵（Email Digest）：</b>
- • <code>/email_now</code> - 立即抓新信並產生 AI 分類摘要：發現「待辦型」(繳作業/繳費/回表單等) 會<b>自動加入待辦</b>；報名型活動只做摘要喵
+ • <code>/email_now</code> - 排入摘要佇列：cron 每 2 分鐘接手一批（預設 5 封，可用 <code>EMAIL_BATCH</code> 調整），跑完直接更新訊息、積壓自動續跑，一封都不漏喵
+ • 摘要會自動把「待辦型」信件（繳作業/繳費/回表單等）加入待辦；報名型活動只做摘要
  • <code>/email_status</code> - 查看信箱連線設定、摘要模型與上次摘要時間
  • <code>/email_raw [N]</code> - 診斷：看 AI 實際收到的信件內容喵（預設 5 封，可指定如 <code>/email_raw 15</code>）
  • 每天早上 9 點 (台北時間) 自動推送一次摘要喵
@@ -163,10 +164,12 @@ export default {
     // --- 每日 Email 摘要 (台北時間早上 9 點) ---
     // 三波嘗試（09:00/09:30/10:30）＋ backlog 續跑（每 5 分鐘）；成功後由 last_digest_date 去重，
     // 失敗會通知且自動重試，不會再靜默整天不發。
+    // /email_now 只寫佇列旗標（webhook 不能跑長流程），這裡在任何時段都要接手。
     try {
       const nowTaipei = getNowTaipei();
       const h = nowTaipei.getUTCHours();
-      if (h >= 9 && h <= 21 && !cronDigestBusy) {
+      const queued = await hasDigestRequest(env).catch(() => false);
+      if (((h >= 9 && h <= 21) || queued) && !cronDigestBusy) {
         cronDigestBusy = true;
         try {
           await runEmailDigest(bot.api, env, { force: false, log: (s) => console.log("[email_digest cron]", s) });

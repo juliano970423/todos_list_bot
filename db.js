@@ -111,13 +111,21 @@ async function initDatabase(env) {
     console.error("bot_events 初始化失敗:", e.message);
   }
 
-  // email_state 新欄位（舊 DB 逐欄 ALTER；重複欄位錯誤屬正常，吞掉）
-  // 只在 isolate 第一次初始化時嘗試，避免每個 webhook 都打 3 次失敗寫入
+  // email_state / digest_runs 新欄位（舊 DB 逐欄 ALTER；重複欄位錯誤屬正常，吞掉）
+  // 只在 isolate 第一次初始化時嘗試，避免每個 webhook 都打十幾次失敗寫入
   if (!emailStateMigrated) {
     for (const ddl of [
       "ALTER TABLE email_state ADD COLUMN backlog INTEGER DEFAULT 0",
       "ALTER TABLE email_state ADD COLUMN last_attempt_at INTEGER DEFAULT 0",
       "ALTER TABLE email_state ADD COLUMN last_alert_date TEXT DEFAULT ''",
+      // 手動佇列（/email_now 只排隊，cron 才做長流程，避免 waitUntil 30 秒被砍）
+      "ALTER TABLE email_state ADD COLUMN force_requested_at INTEGER DEFAULT 0",
+      // 跨 isolate 租約：> now 表示有執行在跑，避免 cron tick 與手動請求重複抓信
+      "ALTER TABLE email_state ADD COLUMN running_until INTEGER DEFAULT 0",
+      "ALTER TABLE email_state ADD COLUMN pending_chat_id TEXT DEFAULT ''",
+      "ALTER TABLE email_state ADD COLUMN pending_message_id INTEGER DEFAULT 0",
+      // 階段耗時（fetch/ai/send ms），下次變慢時不用再猜
+      "ALTER TABLE digest_runs ADD COLUMN detail TEXT DEFAULT ''",
     ]) {
       try { await env.DB.prepare(ddl).run(); } catch {}
     }
@@ -128,9 +136,10 @@ async function initDatabase(env) {
 // --- email_state 操作 ---
 
 async function getEmailState(env, mailboxKey) {
+  const empty = { processed: [], lastDigestDate: "", backlog: 0, lastAttemptAt: 0, lastAlertDate: "", forceRequestedAt: 0, runningUntil: 0, pendingChatId: "", pendingMessageId: 0 };
   try {
     const row = await env.DB.prepare("SELECT * FROM email_state WHERE mailbox_key = ?").bind(mailboxKey).first();
-    if (!row) return { processed: [], lastDigestDate: "", backlog: 0, lastAttemptAt: 0, lastAlertDate: "" };
+    if (!row) return empty;
     let processed = [];
     try { processed = JSON.parse(row.processed_uidls || "[]"); } catch { processed = []; }
     return {
@@ -139,11 +148,101 @@ async function getEmailState(env, mailboxKey) {
       backlog: Number(row.backlog) || 0,
       lastAttemptAt: Number(row.last_attempt_at) || 0,
       lastAlertDate: row.last_alert_date || "",
+      forceRequestedAt: Number(row.force_requested_at) || 0,
+      runningUntil: Number(row.running_until) || 0,
+      pendingChatId: row.pending_chat_id ? String(row.pending_chat_id) : "",
+      pendingMessageId: Number(row.pending_message_id) || 0,
     };
   } catch (e) {
     // 靜默回預設值會讓同一封信被重複處理，必須留下紀錄
     console.error("[email_state] 讀取失敗(回預設值):", e?.message || e);
-    return { processed: [], lastDigestDate: "", backlog: 0, lastAttemptAt: 0, lastAlertDate: "" };
+    return empty;
+  }
+}
+
+// 手動請求排入佇列（webhook 只寫這筆，不做長流程）
+async function requestDigestNow(env, mailboxKey, ts, chatId, messageId) {
+  await env.DB.prepare(`
+    INSERT INTO email_state (mailbox_key, force_requested_at, pending_chat_id, pending_message_id, updated_at)
+    VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+    ON CONFLICT(mailbox_key) DO UPDATE SET
+      force_requested_at = excluded.force_requested_at,
+      pending_chat_id = excluded.pending_chat_id,
+      pending_message_id = excluded.pending_message_id,
+      updated_at = CURRENT_TIMESTAMP
+  `).bind(mailboxKey, Number(ts) || Math.floor(Date.now() / 1000), String(chatId || ""), Number(messageId) || 0).run();
+}
+
+// 續跑時只重新掛旗標，保留原本的佔位訊息
+async function rearmDigestRequest(env, mailboxKey, ts) {
+  try {
+    await env.DB.prepare(
+      "UPDATE email_state SET force_requested_at = ?, updated_at = CURRENT_TIMESTAMP WHERE mailbox_key = ?"
+    ).bind(Number(ts) || Math.floor(Date.now() / 1000), mailboxKey).run();
+  } catch (e) {
+    console.error("[email_state] 續跑旗標失敗:", e?.message || e);
+  }
+}
+
+// 開始執行時吃掉旗標（避免同一筆請求被下一個 tick 再跑一次）
+async function consumeForceRequest(env, mailboxKey) {
+  try {
+    await env.DB.prepare(
+      "UPDATE email_state SET force_requested_at = 0, updated_at = CURRENT_TIMESTAMP WHERE mailbox_key = ?"
+    ).bind(mailboxKey).run();
+  } catch (e) {
+    console.error("[email_state] 清除旗標失敗:", e?.message || e);
+  }
+}
+
+async function clearPendingDigest(env, mailboxKey) {
+  try {
+    await env.DB.prepare(
+      "UPDATE email_state SET pending_chat_id = '', pending_message_id = 0, updated_at = CURRENT_TIMESTAMP WHERE mailbox_key = ?"
+    ).bind(mailboxKey).run();
+  } catch (e) {
+    console.error("[email_state] 清除佔位訊息失敗:", e?.message || e);
+  }
+}
+
+// 跨 isolate 租約：原子搶佔，只有一個執行能拿到（重複的 cron tick / 手動請求都靠這個）
+async function claimDigestLease(env, mailboxKey, nowTs, leaseSec = 300) {
+  try {
+    const res = await env.DB.prepare(`
+      INSERT INTO email_state (mailbox_key, running_until, updated_at)
+      VALUES (?, ?, CURRENT_TIMESTAMP)
+      ON CONFLICT(mailbox_key) DO UPDATE SET
+        running_until = excluded.running_until,
+        updated_at = CURRENT_TIMESTAMP
+      WHERE email_state.running_until IS NULL OR email_state.running_until <= ?
+    `).bind(mailboxKey, Number(nowTs) + Math.max(60, Number(leaseSec) || 300), Number(nowTs)).run();
+    return (res?.meta?.changes || 0) > 0;
+  } catch (e) {
+    console.error("[email_state] 租約取得失敗:", e?.message || e);
+    return false;
+  }
+}
+
+async function releaseDigestLease(env, mailboxKey) {
+  try {
+    await env.DB.prepare(
+      "UPDATE email_state SET running_until = 0, updated_at = CURRENT_TIMESTAMP WHERE mailbox_key = ?"
+    ).bind(mailboxKey).run();
+  } catch (e) {
+    console.error("[email_state] 租約釋放失敗:", e?.message || e);
+  }
+}
+
+// 是否有任何信箱正在等手動請求（scheduled 在任何時段都要接手）
+async function hasDigestRequest(env) {
+  try {
+    const row = await env.DB.prepare(
+      "SELECT 1 AS x FROM email_state WHERE force_requested_at > 0 LIMIT 1"
+    ).first();
+    return !!row;
+  } catch (e) {
+    console.error("[email_state] 佇列查詢失敗:", e?.message || e);
+    return false;
   }
 }
 
@@ -197,14 +296,15 @@ async function startDigestRun(env, mailboxKey, runDate, startedAt) {
   }
 }
 
-async function finishDigestRun(env, id, { ok = false, stage = "", error = "", mails = 0, items = 0 } = {}) {
+async function finishDigestRun(env, id, { ok = false, stage = "", error = "", mails = 0, items = 0, detail = "" } = {}) {
   if (!id) return;
   try {
     await env.DB.prepare(
-      "UPDATE digest_runs SET ended_at = ?, ok = ?, stage = ?, error = ?, mails = ?, items = ? WHERE id = ?"
+      "UPDATE digest_runs SET ended_at = ?, ok = ?, stage = ?, error = ?, mails = ?, items = ?, detail = ? WHERE id = ?"
     ).bind(
       Math.floor(Date.now() / 1000), ok ? 1 : 0, String(stage || ""),
-      String(error || "").slice(0, 300), Number(mails) || 0, Number(items) || 0, id
+      String(error || "").slice(0, 300), Number(mails) || 0, Number(items) || 0,
+      String(detail || "").slice(0, 500), id
     ).run();
   } catch (e) {
     console.error("[digest_runs] 結束紀錄失敗:", e?.message || e);
@@ -227,7 +327,7 @@ async function finalizeStaleDigestRuns(env, mailboxKey, olderThanTs) {
 async function getRecentDigestRuns(env, mailboxKey, limit = 3) {
   try {
     const { results } = await env.DB.prepare(
-      "SELECT run_date, started_at, ended_at, ok, stage, error, mails, items FROM digest_runs WHERE mailbox_key = ? ORDER BY id DESC LIMIT ?"
+      "SELECT run_date, started_at, ended_at, ok, stage, error, mails, items, detail FROM digest_runs WHERE mailbox_key = ? ORDER BY id DESC LIMIT ?"
     ).bind(mailboxKey, Math.max(1, Number(limit) || 3)).all();
     return results || [];
   } catch (e) {
@@ -315,25 +415,37 @@ async function addTodo(env, userId, task, remindAt, cronRule, allDay) {
 
 // 批次新增待辦事項 (一次新增多筆)
 // items: [{task, remindAt, cronRule, allDay}]
+// 冪等：同 user + task + remind_at 已存在就不重複插入。
+// 摘要流程可能在「寫完待辦、還沒存 UID 狀態」時被逾時砍掉，下一輪重跑同一批；
+// 沒有這道守衛就會長出重複待辦。
 async function addTodosBatch(env, userId, items) {
   if (!items || !items.length) return 0;
-  const stmts = items.map(it =>
-    env.DB.prepare("INSERT INTO todos (user_id, task, remind_at, cron_rule, all_day, status) VALUES (?, ?, ?, ?, ?, 0)")
-      .bind(
-        userId,
-        String(it.task).slice(0, 200),
-        parseInt(it.remindAt),
-        (!it.cronRule || it.cronRule === 'n' || it.cronRule === 'null') ? null : it.cronRule,
-        parseInt(it.allDay) ? 1 : 0
+  const uid = String(userId);
+  const stmts = items.map(it => {
+    const task = String(it.task).slice(0, 200);
+    const remindAt = parseInt(it.remindAt);
+    const cronRule = (!it.cronRule || it.cronRule === 'n' || it.cronRule === 'null') ? null : it.cronRule;
+    const allDay = parseInt(it.allDay) ? 1 : 0;
+    return env.DB.prepare(`
+      INSERT INTO todos (user_id, task, remind_at, cron_rule, all_day, status)
+      SELECT ?, ?, ?, ?, ?, 0
+      WHERE NOT EXISTS (
+        SELECT 1 FROM todos WHERE user_id = ? AND task = ? AND remind_at = ? AND status IN (0, 2)
       )
-  );
+    `).bind(uid, task, remindAt, cronRule, allDay, uid, task, remindAt);
+  });
   // D1 batch 原子寫入；非 D1 環境 fallback 逐筆
+  let added = 0;
   if (env.DB.batch) {
-    await env.DB.batch(stmts);
-  } else {
-    for (const s of stmts) await s.run();
+    const res = await env.DB.batch(stmts);
+    for (const r of (res || [])) added += Number(r?.meta?.changes) || 0;
+    return added;
   }
-  return items.length;
+  for (const s of stmts) {
+    const r = await s.run();
+    added += Number(r?.meta?.changes) || 0;
+  }
+  return added;
 }
 
 // 獲取待辦清單
@@ -512,6 +624,13 @@ export {
   setEmailBacklog,
   markDigestAttempt,
   markDigestAlert,
+  requestDigestNow,
+  rearmDigestRequest,
+  consumeForceRequest,
+  clearPendingDigest,
+  claimDigestLease,
+  releaseDigestLease,
+  hasDigestRequest,
   startDigestRun,
   finishDigestRun,
   finalizeStaleDigestRuns,

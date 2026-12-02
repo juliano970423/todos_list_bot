@@ -7,16 +7,30 @@
 // 5. 郵件摘要呼叫強模型 (預設 openai/gpt-6-luna)；一般一句話辨識維持輕量 openai-fast
 import * as chrono from "chrono-node";
 import { fetchMail, buildRedactor } from "./pop3.js";
-import { addTodosBatch, getEmailState, saveEmailState, setEmailBacklog, markDigestAttempt, markDigestAlert, startDigestRun, finishDigestRun, finalizeStaleDigestRuns, getRecentDigestRuns, getRecentBotEvents } from "./db.js";
+import { addTodosBatch, getEmailState, saveEmailState, setEmailBacklog, markDigestAttempt, markDigestAlert, startDigestRun, finishDigestRun, finalizeStaleDigestRuns, getRecentDigestRuns, getRecentBotEvents, requestDigestNow, rearmDigestRequest, consumeForceRequest, clearPendingDigest, claimDigestLease, releaseDigestLease } from "./db.js";
 import { getNowTaipei, localDateToUtcTs, formatDateTimeSmart, formatDateSmart } from "./time.js";
 import { callAI } from "./ai.js";
 import { parseAITimeExpression } from "./router.js";
 
 const MAX_DIGEST_MAILS = 25;
+// 每輪實際處理上限：批次小 → 每次 cron 執行都遠低於 Worker 限制，剩的由下一輪接手
+const DEFAULT_DIGEST_BATCH = 5;
+// 手動佇列的節奏：2 分鐘一輪（cron 週期），比自動的 5 分鐘積極，但仍在友善範圍
+const FORCE_GAP_SEC = 90;
+// 跨 isolate 租約（> 最壞單輪時間）
+const DIGEST_LEASE_SEC = 300;
 const LOOKBACK_HOURS_FIRST = 48;
 const MAX_MAIL_TEXT = 8000;   // 送 AI 的單信內文上限（抓整信，不再只給片段）
 const AI_PARALLEL = 5;        // 一信一呼叫的並行批次大小
 const MAX_MSG_CHARS = 3860;
+
+// 每輪處理封數（EMAIL_BATCH 可覆寫；不得超過信箱設定的 max_mails）
+export function digestBatchSize(env, mb) {
+  const envN = parseInt(env?.EMAIL_BATCH ?? "", 10);
+  const want = Number.isFinite(envN) && envN > 0 ? envN : DEFAULT_DIGEST_BATCH;
+  const cap = Number(mb?.maxMails) > 0 ? Number(mb.maxMails) : MAX_DIGEST_MAILS;
+  return Math.max(1, Math.min(want, cap));
+}
 
 const CATEGORY_EMOJI = {
   "課程": "📚",
@@ -300,7 +314,31 @@ const STAGE_LABEL = {
   pass: "驗證失敗（帳號或密碼）",
   stat: "STAT 失敗",
   session: "連線中斷或協定錯誤",
+  cancelled: "執行被執行環境中止",
 };
+
+// 佔位訊息 edit：HTML 失敗退純文字；訊息被刪/過期回 false，由呼叫端改送新訊息
+async function tryEditDigestMessage(api, chatId, messageId, text) {
+  try {
+    await api.editMessageText(chatId, messageId, text, { parse_mode: "HTML" });
+    return true;
+  } catch {}
+  try {
+    await api.editMessageText(chatId, messageId, String(text).replace(/<[^>]+>/g, ""));
+    return true;
+  } catch {}
+  return false;
+}
+
+// 手動請求失敗的收尾：佔位訊息改成失敗原因並清掉 pending，避免使用者一直等一則不會動的訊息
+async function editPendingDigest(env, api, mb, state, text) {
+  const chatId = String(state?.pendingChatId || "");
+  const messageId = Number(state?.pendingMessageId) || 0;
+  if (!api || !chatId || !messageId) return false;
+  const ok = await tryEditDigestMessage(api, chatId, messageId, text);
+  if (ok) await clearPendingDigest(env, mb.key);
+  return ok;
+}
 
 // 重試/續跑節流：至少間隔 5 分鐘（對學校伺服器友善，避免看起來像攻擊）
 const RETRY_GAP_SEC = 300;
@@ -344,9 +382,17 @@ async function processOneMailbox(api, env, mb, { force = false, log = () => {} }
   const isFirstRun = state.processed.length === 0;
   const sinceTs = isFirstRun ? nowTs - Math.round(mb.lookbackHours * 3600) : null;
   const knownUids = new Set(state.processed);
+  // 手動請求可能來自另一個 isolate（webhook 只寫 DB 旗標），所以不能只看參數
+  const requested = Number(state.forceRequestedAt) > 0;
+  const forced = force || requested;
 
   // 排程節流：backlog>0 時續跑（每 5 分鐘），否則只在三波內且今天還沒成功過
-  if (!force) {
+  if (forced) {
+    if (nowTs - (Number(state.lastAttemptAt) || 0) < FORCE_GAP_SEC) {
+      log(`[${mb.key}] 手動佇列剛跑過（<${FORCE_GAP_SEC}s），跳過`);
+      return { key: mb.key, name: mb.name, skipped: true, count: 0 };
+    }
+  } else {
     const h = nowTaipei.getUTCHours();
     const m = nowTaipei.getUTCMinutes();
     const want = backlog > 0 ? true : (state.lastDigestDate !== today && isDigestWave(h, m));
@@ -357,38 +403,61 @@ async function processOneMailbox(api, env, mb, { force = false, log = () => {} }
     }
   }
 
-  log(`[${mb.key}] processed=${state.processed.length} lastDate=${state.lastDigestDate} backlog=${backlog} firstRun=${isFirstRun}`);
+  log(`[${mb.key}] processed=${state.processed.length} lastDate=${state.lastDigestDate} backlog=${backlog} firstRun=${isFirstRun} requested=${requested}`);
 
   if (!target) {
     log(`[${mb.key}] 沒有 chat 目標（DB 沒有任何 user_id，也沒設 DIGEST_CHAT_ID）`);
     return { key: mb.key, name: mb.name, skipped: true, count: 0 };
   }
 
-  await markDigestAttempt(env, mb.key, nowTs);
-
-  // 上一輪若被 CPU/逾時殺掉（ended_at=NULL）→ 收尾並通知（不會靜默）
-  const stale = await finalizeStaleDigestRuns(env, mb.key, nowTs - STALE_RUN_SEC);
-  if (stale > 0) {
-    await notifyDigestFailure(env, api, target, mb, "killed", "上一輪執行未收尾（CPU/逾時）", today);
+  // 跨 isolate 租約：cron tick 與手動請求同時醒來時，只有一個能真的抓信
+  if (!(await claimDigestLease(env, mb.key, nowTs, DIGEST_LEASE_SEC))) {
+    log(`[${mb.key}] 另一個執行持有租約，跳過`);
+    return { key: mb.key, name: mb.name, skipped: true, count: 0 };
   }
 
-  const runId = await startDigestRun(env, mb.key, today, nowTs);
   try {
-    return await processMailboxInner(api, env, mb, { log, sinceTs, knownUids, target, state, today, nowTs, runId });
-  } catch (e) {
-    await finishDigestRun(env, runId, { ok: false, stage: "exception", error: String(e?.message || e) });
-    await notifyDigestFailure(env, api, target, mb, "exception", e, today);
-    console.error(`[email_digest][${mb.key}] 摘要例外:`, e);
-    return { key: mb.key, name: mb.name, skipped: false, ok: false, stage: "exception", error: String(e?.message || e) };
+    if (requested) await consumeForceRequest(env, mb.key);
+    await markDigestAttempt(env, mb.key, nowTs);
+
+    // 上一輪若被 CPU/逾時殺掉（ended_at=NULL）→ 收尾並通知（不會靜默）
+    const stale = await finalizeStaleDigestRuns(env, mb.key, nowTs - STALE_RUN_SEC);
+    if (stale > 0) {
+      await notifyDigestFailure(env, api, target, mb, "killed", "上一輪執行未收尾（CPU/逾時）", today);
+    }
+
+    const runId = await startDigestRun(env, mb.key, today, nowTs);
+    try {
+      return await processMailboxInner(api, env, mb, { log, sinceTs, knownUids, target, state, today, nowTs, runId, requested });
+    } catch (e) {
+      await finishDigestRun(env, runId, { ok: false, stage: "exception", error: String(e?.message || e) });
+      await notifyDigestFailure(env, api, target, mb, "exception", e, today);
+      if (requested) {
+        await editPendingDigest(env, api, mb, state,
+          `❌ <b>${esc(mb.name)}</b> 摘要流程異常喵\n<code>${esc(String(e?.message || e).slice(0, 120))}</code>\n可以再打 /email_now 重試`);
+      }
+      console.error(`[email_digest][${mb.key}] 摘要例外:`, e);
+      return { key: mb.key, name: mb.name, skipped: false, ok: false, stage: "exception", error: String(e?.message || e) };
+    }
+  } finally {
+    // 無論成功/失敗/例外都要放掉租約，否則要等 5 分鐘過期
+    await releaseDigestLease(env, mb.key);
   }
 }
 
-async function processMailboxInner(api, env, mb, { log, sinceTs, knownUids, target, state, today, nowTs, runId }) {
-  const res = await fetchMail(mb, { knownUids, sinceTs, maxCount: mb.maxMails || MAX_DIGEST_MAILS, full: true, firstRun: state.processed.length === 0 });
+async function processMailboxInner(api, env, mb, { log, sinceTs, knownUids, target, state, today, nowTs, runId, requested = false }) {
+  const batchSize = digestBatchSize(env, mb);
+  const t0 = Date.now();
+  const res = await fetchMail(mb, { knownUids, sinceTs, maxCount: batchSize, full: true, firstRun: state.processed.length === 0 });
+  const fetchMs = Date.now() - t0;
   if (!res.ok) {
     const stageMsg = STAGE_LABEL[res.stage] || res.stage || "未知錯誤";
-    await finishDigestRun(env, runId, { ok: false, stage: res.stage || "fetch", error: res.error });
+    await finishDigestRun(env, runId, { ok: false, stage: res.stage || "fetch", error: res.error, detail: JSON.stringify({ fetch_ms: fetchMs, batch: batchSize }) });
     await notifyDigestFailure(env, api, target, mb, res.stage || "fetch", `${stageMsg}｜${res.error || ""}`, today);
+    if (requested) {
+      await editPendingDigest(env, api, mb, state,
+        `❌ <b>${esc(mb.name)}</b> 摘要失敗喵（${esc(stageMsg)}）\n<code>${esc(String(res.error || "").slice(0, 120))}</code>\n稍後自動重試，也可以再打 /email_now`);
+    }
     return { key: mb.key, name: mb.name, skipped: false, ok: false, stage: res.stage, error: String(res.error || "") };
   }
 
@@ -399,7 +468,13 @@ async function processMailboxInner(api, env, mb, { log, sinceTs, knownUids, targ
     const mark = (state.processed.length === 0 && Array.isArray(res.uids)) ? res.uids : [...knownUids];
     await saveEmailState(env, mb.key, mark, today);
     await setEmailBacklog(env, mb.key, 0);
-    await finishDigestRun(env, runId, { ok: true, mails: 0, items: 0 });
+    // 手動請求要有回音：把佔位訊息更新成「沒有新信」，不然使用者會一直等
+    if (requested) {
+      await editPendingDigest(env, api, mb, state,
+        `📭 <b>${esc(mb.name)}</b> 沒有新信喵～\n🗓 ${esc(today)}\n（若剛才有信，可能已經在上一輪處理過了）`);
+      await clearPendingDigest(env, mb.key);
+    }
+    await finishDigestRun(env, runId, { ok: true, mails: 0, items: 0, detail: JSON.stringify({ fetch_ms: fetchMs, batch: 0, remaining: 0 }) });
     return { key: mb.key, name: mb.name, skipped: false, ok: true, count: 0, remaining: 0 };
   }
 
@@ -426,6 +501,7 @@ async function processMailboxInner(api, env, mb, { log, sinceTs, knownUids, targ
   // 一信一呼叫（AI_PARALLEL 封一批並行）：每封信拿到完整內文與完整注意力，
   // 單封失敗只影響該封（標記 AI 摘要失敗），不再像舊版 25 封擠一個 prompt 集體降質
   const rows = new Array(aiMails.length).fill(null);
+  const tAi = Date.now();
   for (let i = 0; i < aiMails.length; i += AI_PARALLEL) {
     const chunk = aiMails.slice(i, i + AI_PARALLEL);
     const settled = await Promise.allSettled(chunk.map((m, j) =>
@@ -443,15 +519,18 @@ async function processMailboxInner(api, env, mb, { log, sinceTs, knownUids, targ
   }
   const aiJson = rows.filter(Boolean);
   const failedCount = rows.length - aiJson.length;
+  const aiMs = Date.now() - tAi;
 
   const items = aiJson.length ? await buildDigestItems(env, contentMails, aiJson, redactor, nowTs) : [];
 
   // 先把待辦寫進 DB，再渲染訊息 — 這樣訊息裡的 ✅ 才反映真實結果
+  // addTodosBatch 冪等：重跑同一批（上次被砍在存 UID 之前）不會長出重複待辦
   const validItems = items.filter((i) => i.valid);
   let addErrMsg = null;
+  let addedCount = 0;
   if (validItems.length) {
     try {
-      await addTodosBatch(env, String(target), validItems.map((v) => ({ task: v.task, remindAt: v.remindAt, cronRule: null, allDay: v.allDay })));
+      addedCount = await addTodosBatch(env, String(target), validItems.map((v) => ({ task: v.task, remindAt: v.remindAt, cronRule: null, allDay: v.allDay })));
       validItems.forEach((v) => { v.added = true; });
     } catch (e) {
       console.error(`[email_digest][${mb.key}] 自動加入待辦失敗:`, e);
@@ -467,7 +546,9 @@ async function processMailboxInner(api, env, mb, { log, sinceTs, knownUids, targ
     if (failedCount > 0) msg += `\n\n⚠️ ${failedCount} 封 AI 解析失敗`;
     if (blankNote) msg += blankNote;
     if (validItems.length && addErrMsg === null) {
-      msg += `\n\n✅ <b>已自動加入 ${validItems.length} 筆待辦喵～</b>（之後可用 /list 檢視，🗑️ 認定誤植可刪除）`;
+      msg += addedCount > 0
+        ? `\n\n✅ <b>已自動加入 ${addedCount} 筆待辦喵～</b>（之後可用 /list 檢視，🗑️ 認定誤植可刪除）`
+        : `\n\n✅ 這些待辦原本就在清單裡，沒有重複加入喵`;
     } else if (addErrMsg !== null) {
       msg += `\n\n⚠️ 自動加入待辦失敗喵：<code>${esc(addErrMsg).slice(0, 120)}</code>`;
     }
@@ -480,30 +561,76 @@ async function processMailboxInner(api, env, mb, { log, sinceTs, knownUids, targ
     if (blankNote) msg += blankNote;
   }
 
+  // 這一輪還有沒消化的信 → 明講，下一輪自動接手（不是「未列入」，一封都不丟）
+  if (remaining > 0) {
+    msg += `\n\n⏳ 還有 ${remaining} 封，下一輪自動接續喵（不會漏掉）`;
+  }
+
+  const tSend = Date.now();
+  const pendingChat = requested ? String(state.pendingChatId || "") : "";
+  const pendingMsg = requested ? (Number(state.pendingMessageId) || 0) : 0;
+  const isFinalBatch = remaining === 0;
+  let delivered = false;
+  let sendErr = null;
+
   if (target && api) {
-    // HTML 解析失敗的保險：改送純文字（剝掉標籤），確保使用者至少收得到內容
-    try {
-      await api.sendMessage(target, msg, { parse_mode: "HTML" });
-    } catch (e) {
-      console.error(`[email_digest][${mb.key}] HTML 送出失敗，改純文字重送:`, e.message);
+    if (pendingMsg && pendingChat) {
+      if (isFinalBatch) {
+        // 單批（或最後一批）：佔位訊息直接變成結果，不多送一則
+        delivered = await tryEditDigestMessage(api, pendingChat, pendingMsg, msg);
+      } else {
+        // 還有多批：佔位訊息顯示進度，本批摘要另發
+        await tryEditDigestMessage(api, pendingChat, pendingMsg,
+          `📥 <b>${esc(mb.name)}</b> 摘要進行中喵\n` +
+          `本輪 ${res.mails.length} 封已摘要，剩餘 ${remaining} 封\n` +
+          `下一輪（約 2 分鐘）自動接續，全部完成後會更新這則訊息。`);
+      }
+    }
+    if (!delivered) {
+      // HTML 解析失敗的保險：改送純文字（剝掉標籤），確保使用者至少收得到內容
       try {
-        const plain = msg.replace(/<[^>]+>/g, "");
-        await api.sendMessage(target, plain);
-      } catch (e2) {
-        console.error(`[email_digest][${mb.key}] 送出摘要失敗:`, e2);
-        await finishDigestRun(env, runId, { ok: false, stage: "send", error: String(e2?.message || e2) });
-        await notifyDigestFailure(env, api, target, mb, "send", e2, today);
-        return { key: mb.key, name: mb.name, skipped: false, ok: false, stage: "send", error: String(e2?.message || e2) };
+        await api.sendMessage(target, msg, { parse_mode: "HTML" });
+        delivered = true;
+      } catch (e) {
+        console.error(`[email_digest][${mb.key}] HTML 送出失敗，改純文字重送:`, e.message);
+        try {
+          await api.sendMessage(target, msg.replace(/<[^>]+>/g, ""));
+          delivered = true;
+        } catch (e2) {
+          sendErr = e2;
+        }
       }
     }
   }
 
-  // 送出成功後才寫狀態；剩餘封數寫入 backlog，下一輪（每 5 分鐘）自動續跑
+  if (sendErr) {
+    console.error(`[email_digest][${mb.key}] 送出摘要失敗:`, sendErr);
+    await finishDigestRun(env, runId, { ok: false, stage: "send", error: String(sendErr?.message || sendErr), detail: JSON.stringify({ fetch_ms: fetchMs, ai_ms: aiMs }) });
+    await notifyDigestFailure(env, api, target, mb, "send", sendErr, today);
+    if (requested) {
+      await editPendingDigest(env, api, mb, state,
+        `❌ <b>${esc(mb.name)}</b> 摘要已產生但送出失敗喵\n<code>${esc(String(sendErr?.message || sendErr).slice(0, 120))}</code>\n可以再打 /email_now 重試`);
+    }
+    return { key: mb.key, name: mb.name, skipped: false, ok: false, stage: "send", error: String(sendErr?.message || sendErr) };
+  }
+
+  // 送出成功後才寫狀態；剩餘封數寫入 backlog，下一輪自動續跑
   const newUids = res.mails.map((m) => m.uid);
   await saveEmailState(env, mb.key, [...state.processed, ...newUids], today);
   await setEmailBacklog(env, mb.key, remaining);
-  await finishDigestRun(env, runId, { ok: true, mails: res.mails.length, items: items.length });
-  return { key: mb.key, name: mb.name, skipped: false, ok: true, count: res.mails.length, remaining, digestItems: items.length, autoAdded: validItems.length, addErrMsg };
+
+  // 手動佇列：還有剩就重新掛旗標（下一輪 2 分鐘內接手）；全部完成就收掉佔位訊息狀態
+  if (requested) {
+    if (isFinalBatch) await clearPendingDigest(env, mb.key);
+    else await rearmDigestRequest(env, mb.key, Math.floor(Date.now() / 1000));
+  }
+
+  const sendMs = Date.now() - tSend;
+  await finishDigestRun(env, runId, {
+    ok: true, mails: res.mails.length, items: items.length,
+    detail: JSON.stringify({ fetch_ms: fetchMs, ai_ms: aiMs, send_ms: sendMs, batch: res.mails.length, remaining, added: addedCount }),
+  });
+  return { key: mb.key, name: mb.name, skipped: false, ok: true, count: res.mails.length, remaining, digestItems: items.length, autoAdded: addedCount, addErrMsg };
 }
 
 // ============== 排程 / 手動入口 ==============
@@ -537,47 +664,54 @@ export async function runEmailDigest(api, env, { force = false, log = () => {}, 
   return { results };
 }
 
-// /email_now 手動觸發（本機 / bot 對話框中的 ctx 也可以）
-// 單飛機制：同一個 chat 同時只跑一輪，避免並發造成重複抓信/重複加入待辦
-const emailNowRunning = new Set();
-
+// /email_now：只排隊，不做長流程。
+// 原因：fetch handler 的 ctx.waitUntil 只有「回應後約 30 秒」壽命，
+// 舊版在這裡直接跑 25 封 POP3 + 25 次 AI，會被 Cloudflare 直接取消（連 catch 都沒有）。
+// 現在由 cron（每 2 分鐘）接手，一輪只做 EMAIL_BATCH 封，跑完 edit 這則佔位訊息。
 export async function handleEmailNow(ctx, env) {
-  const runKey = String(ctx.chat.id);
-  if (emailNowRunning.has(runKey)) {
-    return ctx.reply("⏳ 上一輪摘要還在跑喵（約 10-30 秒），先等它完成再按喔");
+  const chatId = String(ctx.chat.id);
+  const mbs = getMailboxes(env, chatId);
+  if (!mbs.length) {
+    return ctx.reply(`📭 尚未設定任何 Email 信箱喵。\n\n<b>設定方式（二選一）：</b>\n1. 簡單版 secrets：<code>POP3_HOST</code> / <code>POP3_PORT</code> / <code>POP3_TLS</code> / <code>POP3_USER</code> / <code>POP3_PASS</code>\n2. 進階版：<code>EMAIL_ACCOUNTS</code> secret 放 JSON，可設定多個信箱`, { parse_mode: "HTML" });
   }
-  emailNowRunning.add(runKey);
-  const wait = await ctx.reply("📬 喵～正在檢查信箱並做 AI 摘要…（約 10-30 秒）");
-  // 佔位訊息一定收回：HTML 編輯 → 純文字編輯 → 刪除後改發新訊
-  const finish = async (text) => {
-    try {
-      await ctx.api.editMessageText(ctx.chat.id, wait.message_id, text, { parse_mode: "HTML" });
-      return;
-    } catch {}
-    const plain = text.replace(/<[^>]+>/g, "");
-    try {
-      await ctx.api.editMessageText(ctx.chat.id, wait.message_id, plain);
-      return;
-    } catch {}
-    try { await ctx.api.deleteMessage(ctx.chat.id, wait.message_id); } catch {}
-    try { await ctx.reply(plain); } catch {}
-  };
-  try {
-    const { results } = await runEmailDigest(ctx.api, env, { force: true, log: (s) => console.log("[email_now]", s), chatId: String(ctx.chat.id) });
-    const parts = [];
-    for (const r of results) {
-      if (r.skipped) parts.push(`⏭ <b>${esc(r.name)}</b>：今日摘要已送過，跳過`);
-      else if (r.ok) parts.push(`✅ <b>${esc(r.name)}</b>：${r.count} 封新信${r.autoAdded ? `，已自動加入 ${r.autoAdded} 筆待辦` : ""}`);
-      else parts.push(`❌ <b>${esc(r.name)}</b>：${esc(r.stage || "")} — <code>${esc(String(r.error || "")).slice(0, 90)}</code>`);
+
+  const nowTs = Math.floor(Date.now() / 1000);
+  // 租約中的信箱 = 還在跑，不要重複排隊（租約存在 D1，跨 isolate 也有效）
+  for (const mb of mbs) {
+    const st = await getEmailState(env, mb.key);
+    if (Number(st.runningUntil) > nowTs) {
+      return ctx.reply(
+        `⏳ <b>${esc(mb.name)}</b> 上一輪還在跑喵（剩餘 ${Number(st.backlog) || 0} 封），約 2 分鐘內會繼續，先不用重按。`,
+        { parse_mode: "HTML" }
+      );
     }
-    let summary;
-    if (!results.length) summary = `📭 尚未設定任何 Email 信箱喵。\n\n<b>設定方式（二選一）：</b>\n1. 簡單版 secrets：<code>POP3_HOST</code> / <code>POP3_PORT</code> / <code>POP3_TLS</code> / <code>POP3_USER</code> / <code>POP3_PASS</code>\n2. 進階版：<code>EMAIL_ACCOUNTS</code> secret 放 JSON，可設定多個信箱`;
-    else summary = `📬 <b>Email 檢查完成喵～</b>\n${parts.join("\n")}`;
-    await finish(summary);
+  }
+
+  const first = mbs[0];
+  const st0 = await getEmailState(env, first.key);
+  const wait = await ctx.reply(
+    `📥 已排入佇列喵～\n` +
+    `📬 <b>${esc(first.name)}</b>${mbs.length > 1 ? ` 等 ${mbs.length} 個信箱` : ""}\n` +
+    `⏳ 剩餘待處理：${Number(st0.backlog) || 0} 封 · 每輪 ${digestBatchSize(env, first)} 封\n\n` +
+    `cron 每 2 分鐘接手；積壓會分批續跑，全部完成後這則訊息會直接變成摘要結果。`,
+    { parse_mode: "HTML" }
+  );
+
+  try {
+    // 舊的佔位訊息（上一次 /email_now 留下的）收掉，避免兩則「已排入」互相打架
+    if (st0.pendingMessageId && st0.pendingChatId && Number(st0.pendingMessageId) !== Number(wait.message_id)) {
+      await tryEditDigestMessage(ctx.api, st0.pendingChatId, st0.pendingMessageId,
+        "🔁 這則請求已被新的 /email_now 取代，請看最新那則喵");
+    }
+    for (let i = 0; i < mbs.length; i++) {
+      // 只有第一個信箱共用這則佔位訊息，其餘摘要另外發
+      await requestDigestNow(env, mbs[i].key, nowTs, i === 0 ? chatId : "", i === 0 ? wait.message_id : 0);
+    }
   } catch (e) {
-    await finish(`❌ 摘要流程異常喵：<code>${esc(String(e?.message || e)).slice(0, 160)}</code>`);
-  } finally {
-    emailNowRunning.delete(runKey);
+    console.error("[email_now] 排入佇列失敗:", e);
+    const ok = await tryEditDigestMessage(ctx.api, chatId, wait.message_id,
+      `❌ 排入佇列失敗喵：<code>${esc(String(e?.message || e)).slice(0, 120)}</code>\n請再打一次 /email_now`);
+    if (!ok) await ctx.reply(`❌ 排入佇列失敗喵，請再打一次 /email_now`);
   }
 }
 
@@ -591,7 +725,7 @@ export async function handleEmailStatus(ctx, env) {
   for (const mb of mbs) {
     const st = await getEmailState(env, mb.key);
     const runs = await getRecentDigestRuns(env, mb.key, 3);
-    lines.push(`📪 <b>${esc(mb.name)}</b> (key 先別管)\n   ⚙️ ${esc(mb.protocol)}://${esc(maskUser(mb.user))}@${esc(mb.host)}:${mb.port} (${esc(mb.mode)})\n   🕐 上次摘要：${esc(st.lastDigestDate || "還沒跑過")}\n   📂 已追蹤 UID：${st.processed.length}\n   📥 剩餘待處理：${Number(st.backlog) || 0} 封`);
+    lines.push(`📪 <b>${esc(mb.name)}</b> (key 先別管)\n   ⚙️ ${esc(mb.protocol)}://${esc(maskUser(mb.user))}@${esc(mb.host)}:${mb.port} (${esc(mb.mode)})\n   🕐 上次摘要：${esc(st.lastDigestDate || "還沒跑過")}\n   📂 已追蹤 UID：${st.processed.length}\n   📥 剩餘待處理：${Number(st.backlog) || 0} 封\n   🧾 每輪上限：${digestBatchSize(env, mb)} 封\n   🔒 執行中：${Number(st.runningUntil) > Math.floor(Date.now() / 1000) ? "是" : "否"}\n   📥 手動佇列：${Number(st.forceRequestedAt) > 0 ? "排隊中（下一輪接手）" : "無"}`);
     if (runs.length) {
       const runLines = runs.map((r) => {
         const t = new Date((r.started_at || 0) * 1000).toLocaleString("zh-TW", { timeZone: "Asia/Taipei", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false });
@@ -600,7 +734,18 @@ export async function handleEmailStatus(ctx, env) {
         if (r.stage) parts.push(esc(r.stage));
         if (r.mails) parts.push(`${r.mails} 封`);
         if (!r.ok && r.error) parts.push(esc(String(r.error).slice(0, 40)));
-        return "      " + parts.join(" · ");
+        let timings = "";
+        try {
+          const d = r.detail ? JSON.parse(r.detail) : null;
+          if (d && (d.fetch_ms != null || d.ai_ms != null)) {
+            const seg = [];
+            if (d.fetch_ms != null) seg.push(`抓${Math.round(d.fetch_ms)}ms`);
+            if (d.ai_ms != null) seg.push(`AI${Math.round(d.ai_ms)}ms`);
+            if (d.send_ms != null) seg.push(`送${Math.round(d.send_ms)}ms`);
+            if (seg.length) timings = ` · ${seg.join("/")}`;
+          }
+        } catch {}
+        return "      " + parts.join(" · ") + timings;
       });
       lines.push(`   📜 最近執行：\n${runLines.join("\n")}`);
     } else {
