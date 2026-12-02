@@ -13,9 +13,18 @@ class TcpLine {
     this.pending = "";
   }
   async readChunk() {
-    const { value, done } = await this.reader.read();
-    if (done) throw new Error("連線已關閉 (EOF)");
-    this.pending += dec.decode(value, { stream: true });
+    // 讀取逾時：學校伺服器不回時必須快速失敗，不能讓 Worker 卡到被殺
+    let timer = null;
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error("POP3 讀取逾時 (15s)")), 15000);
+    });
+    try {
+      const { value, done } = await Promise.race([this.reader.read(), timeout]);
+      if (done) throw new Error("連線已關閉 (EOF)");
+      this.pending += dec.decode(value, { stream: true });
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
   // 單行回應 "+OK ..." / "-ERR ..."
   async line(maxBytes = 65536) {
@@ -27,23 +36,52 @@ class TcpLine {
     this.pending = i >= 0 ? this.pending.slice(i + 2) : "";
     return out;
   }
-  // 多行回應，以 "\r\n.\r\n" 結尾
-  // 關鍵：無論內容多大都必須吃到結尾記號為止。舊版撞到 260KB 就放棄並清空 pending，
-  // 結尾記號殘留在 socket 裡 → 後續每條命令全部錯位 → 每封信都解出上一封信的
-  // base64 碎片（「5 封全空白」的根因）。內容過大只截斷回傳，對齊必須保住。
-  // 超過 hardBytes 視為連線中毒（無法合理對齊），throw 由呼叫端中止本輪。
-  async multi(maxBytes = 260000, hardBytes = 5000000) {
-    while (this.pending.indexOf("\r\n.\r\n") < 0) {
-      await this.readChunk();
-      if (this.pending.length > hardBytes) {
+  // 多行回應（O(n) 串流版）：
+  // 每讀到一個 chunk 就交給 onData，不在這裡累積整封內容（舊版每輪 indexOf 整封 → O(n²)，
+  // 4MB 信在 1KB chunk 下要 4.3 秒 CPU，整批信直接把 Worker 30 秒 CPU 燒爆）。
+  // 只保留最後 4 字元處理「終止符跨 chunk」；終止符後的殘留放回 pending 供下一條命令使用。
+  async multiStream(onData, hardBytes = 64 * 1024 * 1024) {
+    const TERM = "\r\n.\r\n";
+    let carry = this.pending; // 讀 status line 時可能已把 body 開頭一起讀進來
+    this.pending = "";
+    let total = 0;
+    while (true) {
+      const idx = carry.indexOf(TERM);
+      if (idx >= 0) {
+        const body = carry.slice(0, idx);
+        if (body) onData(body);
+        this.pending = carry.slice(idx + TERM.length);
+        return;
+      }
+      // 沒有終止符：先交付「確定不含終止符開頭」的部分，尾巴留著跨界比對
+      const keep = TERM.length - 1;
+      if (carry.length > keep) {
+        const safe = carry.slice(0, carry.length - keep);
+        onData(safe);
+        carry = carry.slice(carry.length - keep);
+      }
+      const { value, done } = await this.reader.read();
+      if (done) {
+        this.poisoned = true;
+        throw new Error("連線已關閉 (EOF)");
+      }
+      const s = dec.decode(value, { stream: true });
+      total += s.length;
+      if (total > hardBytes) {
         this.poisoned = true;
         throw new Error("多行回應超過硬上限，連線已中毒");
       }
+      carry += s;
     }
-    const i = this.pending.indexOf("\r\n.\r\n");
-    let out = this.pending.slice(0, i);
-    this.pending = this.pending.slice(i + 5);
-    if (out.length > maxBytes) out = out.slice(0, maxBytes); // 截斷內容，但結尾已吃掉、stream 仍對齊
+  }
+
+  // 舊介面（UIDL/LIST/TOP 等小型回應）：用上面的串流實作，維持原本截斷語意
+  async multi(maxBytes = 260000, hardBytes = 64 * 1024 * 1024) {
+    let out = "";
+    await this.multiStream((chunk) => {
+      if (out.length >= maxBytes) return;
+      out += chunk.slice(0, maxBytes - out.length);
+    }, hardBytes);
     return out;
   }
   async cmdSingle(s) { await this.writer.write(TE.encode(s + "\r\n")); return this.line(); }
@@ -55,6 +93,14 @@ class TcpLine {
     if (st.startsWith("-ERR")) return { st, body: "" };
     const body = await this.multi();
     return { st, body };
+  }
+  // 串流版 cmdMulti：用於 RETR 大信，邊讀邊交給 collector，不保存整封
+  async cmdStream(s, onData, hardBytes = 64 * 1024 * 1024) {
+    await this.writer.write(TE.encode(s + "\r\n"));
+    const st = await this.line();
+    if (st.startsWith("-ERR")) return { st, ok: false };
+    await this.multiStream(onData, hardBytes);
+    return { st, ok: true };
   }
   async startTls() {
     try { this.reader.releaseLock(); } catch {}
@@ -71,6 +117,171 @@ class TcpLine {
   }
 }
 
+// ---------- 串流 MIME 抽取（RETR 用） ----------
+// 只保留 text/* part 的原始內容，附件（圖片/PDF/二進位）邊讀邊丟。
+// 重點：不保存整封信、不截斷正文、不跳過任何信件；記憶體不會隨附件大小成長。
+const MAX_PART_BYTES = 2 * 1024 * 1024; // 單一 text part 保留上限（正常正文遠低於此）
+const MAX_LINE_BYTES = 1024 * 1024;     // 單行上限（防畸形信吃爆記憶體）
+
+export class MimeCollector {
+  constructor() {
+    this.buf = "";
+    this.rawHead = "";
+    this.bytes = 0;
+    this.outerHeaders = null;
+    this.outerHdrLines = [];
+    this.stack = [];       // multipart boundary 堆疊
+    this.partHdr = null;   // null = 不在 part header 區
+    this.current = null;   // 目前要收集的 text part
+    this.parts = [];
+  }
+
+  feed(chunk) {
+    this.bytes += chunk.length;
+    if (!this.rawHead) this.rawHead = String(chunk).slice(0, 120);
+    this.buf += chunk;
+    let start = 0;
+    let nl;
+    while ((nl = this.buf.indexOf("\n", start)) >= 0) {
+      const line = this.buf.slice(start, nl).replace(/\r$/, "");
+      start = nl + 1;
+      this.line(line);
+    }
+    this.buf = this.buf.slice(start);
+    if (this.buf.length > MAX_LINE_BYTES) this.buf = ""; // 畸形超長行：丟棄，避免 OOM
+  }
+
+  line(line) {
+    // POP3 dot-stuffing：行首 ".." 要還原成 "."
+    if (line.startsWith("..")) line = line.slice(1);
+
+    // 1) 外層 header（到第一個空行為止）
+    if (this.outerHeaders === null) {
+      if (line === "") {
+        this.outerHeaders = parseHeaders(this.outerHdrLines.join("\n") + "\n");
+        const ct = parseCtype(this.outerHeaders["content-type"] || "text/plain");
+        if (ct.type === "multipart" && ct.params.boundary) {
+          this.stack.push(ct.params.boundary);
+          this.partHdr = []; // 期待第一個 boundary 後的 part header
+        } else {
+          this.startPart(ct.full, ct.params.charset, this.outerHeaders["content-transfer-encoding"] || "");
+        }
+        return;
+      }
+      this.outerHdrLines.push(line);
+      return;
+    }
+
+    // 2) boundary（只在 multipart 內判定）
+    if (this.stack.length && line.startsWith("--")) {
+      const rawB = line.slice(2).trim();
+      const closing = rawB.endsWith("--");
+      const name = (closing ? rawB.slice(0, -2) : rawB).trim();
+      if (name === this.stack[this.stack.length - 1]) {
+        this.endPart();
+        if (closing) {
+          this.stack.pop();
+          this.partHdr = null; // 回到上層 body（忽略）
+        } else {
+          this.partHdr = [];   // 下一個 part 的 header
+        }
+        return;
+      }
+    }
+
+    // 3) part header
+    if (this.partHdr !== null) {
+      if (line === "") {
+        const hdrs = parseHeaders(this.partHdr.join("\n") + "\n");
+        const ct = parseCtype(hdrs["content-type"] || "text/plain");
+        if (ct.type === "multipart" && ct.params.boundary) {
+          this.stack.push(ct.params.boundary);
+          this.partHdr = []; // 巢狀 multipart：等它的 boundary
+        } else {
+          this.partHdr = null; // 離開 header 區，下一行起是 part body
+          this.startPart(ct.full, ct.params.charset, hdrs["content-transfer-encoding"] || "");
+        }
+        return;
+      }
+      this.partHdr.push(line);
+      return;
+    }
+
+    // 4) part body：只收 text/*，其餘（附件）直接丟
+    if (this.current && this.current.len < MAX_PART_BYTES) {
+      const add = line + "\n";
+      this.current.chunks.push(add);
+      this.current.len += add.length;
+    }
+  }
+
+  startPart(fullType, charset, cte) {
+    const main = String(fullType || "text/plain").split(";")[0].trim().toLowerCase();
+    const [type, sub = "plain"] = main.split("/");
+    if (type === "text") {
+      this.current = { sub: sub.trim(), cte, charset, chunks: [], len: 0 };
+    } else {
+      this.current = null;
+    }
+  }
+
+  endPart() {
+    if (this.current) {
+      this.parts.push({
+        sub: this.current.sub,
+        cte: this.current.cte,
+        charset: this.current.charset,
+        raw: this.current.chunks.join(""),
+      });
+      this.current = null;
+    }
+  }
+
+  finish() {
+    // 最後一行（沒有換行結尾）
+    if (this.buf) {
+      const last = this.buf.replace(/\r$/, "");
+      this.buf = "";
+      this.line(last);
+    }
+    this.endPart();
+    if (this.outerHeaders === null) {
+      this.outerHeaders = parseHeaders(this.outerHdrLines.join("\n") + "\n");
+    }
+    const h = this.outerHeaders || {};
+    const subject = decodeHeader(h.subject || "");
+    const from = cleanFrom(decodeHeader(h.from || ""));
+    const to = cleanFrom(decodeHeader(h.to || ""));
+    const dateStr = h.date || "";
+    let ts = 0;
+    try { const d = new Date(dateStr); if (!isNaN(d.getTime())) ts = Math.floor(d.getTime() / 1000); } catch {}
+
+    const effLen = (t) => String(t || "").replace(/\s+/g, "").length;
+    let bestPlain = "", bestHtml = "";
+    for (const p of this.parts) {
+      let t = decodeByCte(p.raw, p.cte, p.charset);
+      if (p.sub === "html") {
+        t = htmlToText(t);
+        if (effLen(t) > effLen(bestHtml)) bestHtml = t;
+      } else if (effLen(t) > effLen(bestPlain)) {
+        bestPlain = t;
+      }
+    }
+    let text = effLen(bestPlain) >= 20
+      ? bestPlain
+      : (effLen(bestHtml) > 0 ? bestHtml : (bestPlain || bestHtml || ""));
+    const bodyEmpty = !String(text || "").replace(/\s+/g, "");
+    if (bodyEmpty) text = subject; // 與 decodeMail 一致：純圖片/附件信至少保留主旨
+    return {
+      subject, from, to, date: dateStr, ts,
+      text: cleanSnippet(text, 8000),
+      bodyEmpty,
+      rawLen: this.bytes,
+      rawHead: this.rawHead,
+    };
+  }
+}
+
 // 取得新郵件清單（快照式：以 UIDL 增量比對 + 回傳信件解碼結果）
 // opts:
 //   knownUids: Set<string>  已處理過的 UIDL（增量判斷）
@@ -80,7 +291,7 @@ class TcpLine {
 //   full: boolean           true = 整信抓回（RETR），摘要品質依賴完整內文時用
 // 回傳 {ok, count, mails:[{uid,n,subject,from,date,ts,text}], stage?, error?, steps}
 export async function fetchMail(inbox, opts = {}) {
-  const { knownUids = new Set(), sinceTs = null, maxCount = 25, topLines = 120, full = false } = opts;
+  const { knownUids = new Set(), sinceTs = null, maxCount = 25, topLines = 120, full = false, firstRun = false } = opts;
   const host = inbox.host, port = inbox.port || 995, mode = inbox.mode || "tls";
   const steps = [];
   let p = null;
@@ -110,59 +321,80 @@ export async function fetchMail(inbox, opts = {}) {
     const sm = stat.match(/^\+OK\s+(\d+)\s+(\d+)/);
     if (!sm) return { ok: false, stage: "stat", error: stat, steps };
     const count = parseInt(sm[1]);
-    if (count === 0) { try { p.close(); } catch {} return { ok: true, count: 0, mails: [], steps }; }
+    if (count === 0) { try { p.close(); } catch {} return { ok: true, count: 0, mails: [], remaining: 0, steps }; }
 
-    // UIDL 清單（只取最後 maxCount*2 附近即可增量比對；先整份讀回（上限 240KB），不行就截）
-    let uidLines = [];
+    // UIDL 清單（整份讀回；只解析，不保存）
     const uidl = await p.cmdMulti("UIDL");
-    uidLines = uidl.body.split(/\r?\n/).filter(Boolean);
-    if (uidLines.length > count) uidLines = uidLines.filter(l => { const sp = l.indexOf(" "); return sp > -1; });
+    const uidLines = uidl.body.split(/\r?\n/).filter(Boolean)
+      .filter(l => l.indexOf(" ") > -1);
 
-    // 解析成 {n, uid}，取最後段做候選
-    const all = uidLines.map(l => { const sp = l.indexOf(" "); return { n: parseInt(l.slice(0, sp)), uid: l.slice(sp + 1).trim() }; });
-    const cand = all.slice(-Math.max(maxCount * 3, 80));
+    // 解析成 {n, uid}；「所有未處理的」都納入（不再只看最後 80 封，避免積壓被永遠跳過）
+    const all = uidLines
+      .map(l => { const sp = l.indexOf(" "); return { n: parseInt(l.slice(0, sp)), uid: l.slice(sp + 1).trim() }; })
+      .filter(x => Number.isFinite(x.n) && x.uid);
 
-    // 新信 = 不在 knownUids 的；再套 sinceTs 時間窗
-    let news = cand.filter(x => !knownUids.has(x.uid));
-    // 載入內容（由舊到新的 TOP，回傳前依時間排序、截 maxCount 封最新的）
+    let unprocessed = all.filter(x => !knownUids.has(x.uid));
+    // 首次回看：只看最新的一小段（時間窗由 sinceTs 過濾），避免把整年份古董信算成 backlog
+    unprocessed.sort((a, b) => b.n - a.n);
+    if (firstRun) unprocessed = unprocessed.slice(0, maxCount * 2);
+    // 最新優先消化：每輪最多 maxCount 封，其餘留給下一輪（backlog），一封都不丟
+    const batch = unprocessed.slice(0, maxCount);
+    const remaining = firstRun ? 0 : Math.max(0, unprocessed.length - batch.length);
+
     const mails = [];
-    for (const item of news.slice(-maxCount * 2)) {
+    // 由舊到新處理（顯示時再依時間排序）
+    for (const item of batch.slice().reverse()) {
       if (p.poisoned) { steps.push(["aborted_poisoned", String(item.n)]); break; }
+      if (full) {
+        // 串流抽取：不保存整封信、不截斷正文、附件邊讀邊丟
+        const col = new MimeCollector();
+        try {
+          const r = await p.cmdStream(`RETR ${item.n}`, (chunk) => col.feed(chunk));
+          if (r.ok) {
+            const m = col.finish();
+            mails.push({ uid: item.uid, n: item.n, ...m });
+          } else {
+            steps.push(["err_resp", `${item.n}: ${String(r.st).slice(0, 60)}`]);
+          }
+        } catch (e) {
+          if (p.poisoned) { steps.push(["poisoned", `${item.n}: ${String(e).slice(0, 60)}`]); break; }
+          steps.push(["fetch_fail", `${item.n}: ${String(e).slice(0, 60)}`]);
+        }
+        continue;
+      }
+
+      // 非 full：TOP 省頻寬（/email_raw 等診斷路徑仍可能用到）
       let raw = null, st = "";
       try {
-        // full=true 時整信抓回（RETR）；否則 TOP 省頻寬
-        const r = full ? await p.cmdMulti(`RETR ${item.n}`) : await p.cmdMulti(`TOP ${item.n} ${topLines}`);
+        const r = await p.cmdMulti(`TOP ${item.n} ${topLines}`);
         st = r.st;
         if (r.st.startsWith("+OK")) raw = r.body;
-        else if (!full) {
+        else {
           // TOP 被拒絕（-ERR 單行回應）→ 退回 RETR
           const r2 = await p.cmdMulti(`RETR ${item.n}`);
           st = r2.st;
           if (r2.st.startsWith("+OK")) raw = r2.body;
         }
-      }
-      catch (e) {
+      } catch (e) {
         if (p.poisoned) { steps.push(["poisoned", `${item.n}: ${String(e).slice(0, 60)}`]); break; }
-        steps.push(["fetch_fail", `${item.n}: ${String(e).slice(0, 60)}`]); continue;
+        steps.push(["fetch_fail", `${item.n}: ${String(e).slice(0, 60)}`]);
+        continue;
       }
       if (raw == null) {
-        // 狀態行不是 +OK（-ERR 或非預期回應）→ 跳過這封，不吃 body 也不留髒資料
         steps.push(["err_resp", `${item.n}: ${String(st).slice(0, 60)}`]);
         continue;
       }
       try {
-        const m = decodeMail(raw, full ? 8000 : 1600);
-        // 診斷用：raw 長度與前 120 字元（/email_raw 顯示，判斷「解不出」是 raw 空還是解析壞）
+        const m = decodeMail(raw, 1600);
         mails.push({ uid: item.uid, n: item.n, rawLen: raw.length, rawHead: raw.slice(0, 120), ...m });
       } catch (e) { steps.push(["decode_fail", `${item.n}: ${String(e).slice(0, 60)}`]); }
     }
     try { p.close(); } catch {}
 
-    // 過濾時間窗 + 截取 maxCount 封最新
+    // 過濾時間窗 + 依時間排序（筆數已在上面用 maxCount 控制）
     let list = sinceTs != null ? mails.filter(m => (m.ts || 0) >= sinceTs) : mails;
-    if (list.length > maxCount) list = list.slice(-maxCount);
     list.sort((a, b) => (a.ts || 0) - (b.ts || 0));
-    return { ok: true, count, mails: list, steps };
+    return { ok: true, count, mails: list, remaining, uids: all.map(x => x.uid), steps };
   } catch (e) {
     try { p?.close(); } catch {}
     return { ok: false, stage: "session", error: String(e).slice(0, 300), steps };

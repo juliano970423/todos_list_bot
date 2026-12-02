@@ -1,5 +1,5 @@
 import { Bot, InlineKeyboard } from "grammy";
-import { initDatabase, claimUpdate, cleanupProcessedUpdates } from "./db.js";
+import { initDatabase, claimUpdate, cleanupProcessedUpdates, logBotEvent, cleanupBotEvents } from "./db.js";
 import { handleMessage, handleCallbackQuery } from "./router.js";
 import { processScheduledReminders, isMessageNotModified, logSendError } from "./task.js";
 import { handleEmailNow, handleEmailStatus, handleEmailRaw, runEmailDigest } from "./email_digest.js";
@@ -138,7 +138,12 @@ export default {
       return new Response("OK");
     }
 
-    await bot.handleUpdate(update);
+    // Telegram webhook 對慢流程（AI 解析/摘要）有超時；先回 200、流程丟背景執行，
+    // 避免 Telegram 重送（update_id 去重仍是第二道防線）。
+    ctx.waitUntil(bot.handleUpdate(update).catch(async (e) => {
+      console.error("[webhook] handleUpdate 失敗:", e);
+      await logBotEvent(env, "webhook", "handleUpdate", String(e?.message || e)).catch(() => {});
+    }));
     return new Response("OK");
   },
 
@@ -150,18 +155,18 @@ export default {
     await initDatabase(env);
     // update 去重表清理（best-effort，失敗不影響提醒/摘要）
     await cleanupProcessedUpdates(env);
+    // 舊系統事件清理（14 天）
+    await cleanupBotEvents(env, 14);
     const bot = new Bot(env.BOT_TOKEN);
     await processScheduledReminders(bot, env);
 
     // --- 每日 Email 摘要 (台北時間早上 9 點) ---
-    // 舊版只在 m<2 的尖峰窗口跑，cron 稍微延遲就整天沒摘要且無重試；
-    // 改為 09:00-09:09 內每個 tick 都嘗試，同一輪成功與否由 last_digest_date 去重
-    //（processOneMailbox 失敗不寫狀態 → 下個 tick 自動重試）
+    // 三波嘗試（09:00/09:30/10:30）＋ backlog 續跑（每 5 分鐘）；成功後由 last_digest_date 去重，
+    // 失敗會通知且自動重試，不會再靜默整天不發。
     try {
       const nowTaipei = getNowTaipei();
       const h = nowTaipei.getUTCHours();
-      const m = nowTaipei.getUTCMinutes();
-      if (h === 9 && m < 10 && !cronDigestBusy) {
+      if (h >= 9 && h <= 21 && !cronDigestBusy) {
         cronDigestBusy = true;
         try {
           await runEmailDigest(bot.api, env, { force: false, log: (s) => console.log("[email_digest cron]", s) });
@@ -172,6 +177,7 @@ export default {
     } catch (e) {
       cronDigestBusy = false;
       console.error("[email_digest cron] 失敗:", e);
+      await logBotEvent(env, "email_digest", "cron", String(e?.message || e)).catch(() => {});
     }
   }
 };

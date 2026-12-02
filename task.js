@@ -1,7 +1,7 @@
 // task.js - 任務處理模組
 import { InlineKeyboard, InputFile } from "grammy";
 import { formatDateSmart, formatDateTimeSmart, formatShortDateSmart, TAIPEI_OFFSET, getTodayRangeTaipei, getNowTaipei, getMorningReportRangeTaipei, getEveningReportRangeTaipei } from "./time.js";
-import { addTodo, getTodos, getTodosByTimeRange, addHistory, updateCronTodoNextTime, getReportState, saveReportState } from "./db.js";
+import { addTodo, getTodos, getTodosByTimeRange, addHistory, updateCronTodoNextTime, getReportState, saveReportState, logBotEvent } from "./db.js";
 import { calculateNext } from "./time.js";
 import { generateSchedulePng } from "./image.js";
 import { compareTasksByPriority, getTaskTier } from "./priority.js";
@@ -69,10 +69,14 @@ async function sendSchedulePhoto(api, chatId, png, msg, extra = {}) {
 }
 
 // Workers 的 console 對 Error 物件序列化不完整，一律打出 message + stack + Telegram 描述
-function logSendError(tag, stage, e) {
+// 有傳 env 時同時寫入 bot_events（持久遺言，/email_status 可查）
+function logSendError(tag, stage, e, env) {
   const detail = e?.response?.description || e?.description || "";
   console.error(`[${tag}] ${stage}失敗: ${e?.name || "Error"}: ${e?.message || e}${detail ? ` | TG: ${detail}` : ""}`);
   if (e?.stack) console.error(`[${tag}] stack: ${String(e.stack).slice(0, 800)}`);
+  if (env?.DB) {
+    return logBotEvent(env, tag, stage, `${e?.message || e}${detail ? ` | TG: ${detail}` : ""}`).catch(() => {});
+  }
 }
 
 // Telegram benign 400：把同一則訊息編輯成完全一樣的內容＋按鈕時會發生（重複點按鈕）。
@@ -151,7 +155,7 @@ async function renderList(ctx, env, label, startTs = null, endTs = null, aiResul
       });
       photoMsgId = sent?.message_id ?? null;
     } catch (e) {
-      logSendError("renderList", "照片發送", e);
+      logSendError("renderList", "照片發送", e, env);
     }
   }
 
@@ -243,7 +247,7 @@ async function buildListView(env, userId, label, start, end, aiResult, results) 
     });
     console.log(`[renderList] PNG 產生成功, ${png.byteLength} bytes`);
   } catch (e) {
-    logSendError("renderList", "PNG 產生", e);
+    logSendError("renderList", "PNG 產生", e, env);
   }
 
   // 照片訊息用短 caption（完整清單文字在另一則文字訊息上，按鈕也掛在那裡）
@@ -317,7 +321,7 @@ async function refreshListView(ctx, env, userId, label, start, end, photoMsgId =
     await ctx.editMessageText(view.msg, { parse_mode: "HTML", reply_markup: kb });
   } catch (e) {
     // 就地編輯失敗（訊息太舊/解析錯誤）：退回發新訊息，確保使用者看得到最新狀態
-    logSendError("refreshListView", "就地編輯", e);
+    logSendError("refreshListView", "就地編輯", e, env);
     await ctx.reply(view.msg, { parse_mode: "HTML", reply_markup: kb }).catch(() => {});
   }
   if (photoMsgId && view.png) {
@@ -431,7 +435,7 @@ async function renderHistory(ctx, env, label, startTs = null, endTs = null) {
     });
     console.log(`[renderHistory] PNG 產生成功, ${png.byteLength} bytes`);
   } catch (e) {
-    logSendError("renderHistory", "PNG 產生", e);
+    logSendError("renderHistory", "PNG 產生", e, env);
   }
 
   if (png) {
@@ -439,7 +443,7 @@ async function renderHistory(ctx, env, label, startTs = null, endTs = null) {
       await replyWithSchedulePhoto(ctx, png, msg);
       return;
     } catch (e) {
-      logSendError("renderHistory", "照片發送", e);
+      logSendError("renderHistory", "照片發送", e, env);
     }
   }
   await sendChunked(ctx, msg, { parse_mode: "HTML" });
@@ -768,7 +772,7 @@ async function processScheduledReminders(bot, env) {
         await sendBotMessageHtml(bot.api, todo.user_id, `🔔 <b>提醒時間到！</b>\n📅 ${escapeHtml(timeLine)}\n👉 ${escapeHtml(todo.task)}`, remindKb ? { reply_markup: remindKb } : {});
       } catch (e) {
         // 單筆發送失敗：不記錄/不推進（下個 tick 自動重試），也不中斷整輪
-        logSendError("提醒", `發送 todo#${todo.id}`, e);
+        await logSendError("提醒", `發送 todo#${todo.id}`, e, env);
         continue;
       }
 
@@ -785,7 +789,7 @@ async function processScheduledReminders(bot, env) {
     }
 
   } catch (e) {
-    logSendError("Cron", "定時任務", e);
+    logSendError("Cron", "定時任務", e, env);
   }
 }
 
@@ -852,7 +856,7 @@ async function processDailyReports(bot, env, nowTaipei) {
           ).bind(userId, timeRange.start).all();
           overdueRows = results || [];
         } catch (e) {
-          logSendError("每日報告", `查詢逾期任務 ${userId}`, e);
+          logSendError("每日報告", `查詢逾期任務 ${userId}`, e, env);
         }
       }
 
@@ -914,14 +918,14 @@ async function processDailyReports(bot, env, nowTaipei) {
               timeTexts: filtered.length ? filteredTimeTexts : overdueTimeTexts,
             });
           } catch (genErr) {
-            logSendError("每日報告", "PNG 產生", genErr);
+            logSendError("每日報告", "PNG 產生", genErr, env);
           }
           if (png) {
             try {
               // caption 上限 1024，太長就只送圖，文字另外分批送（sendSchedulePhoto 內處理）
               await sendSchedulePhoto(bot.api, userId, png, msg, reportKbExtra);
             } catch (sendErr) {
-              logSendError("每日報告", "照片發送", sendErr);
+              logSendError("每日報告", "照片發送", sendErr, env);
               const parts = chunkText(msg, 4096);
               for (let i = 0; i < parts.length; i++) {
                 await sendBotMessageHtml(bot.api, userId, parts[i], (i === parts.length - 1 && reportKb) ? { reply_markup: reportKb } : {});
@@ -934,7 +938,7 @@ async function processDailyReports(bot, env, nowTaipei) {
             }
           }
         } catch (imgErr) {
-          logSendError("每日報告", "圖片流程", imgErr);
+          logSendError("每日報告", "圖片流程", imgErr, env);
           for (const part of chunkText(msg, 4096)) {
             await sendBotMessageHtml(bot.api, userId, part);
           }
@@ -943,7 +947,7 @@ async function processDailyReports(bot, env, nowTaipei) {
 
       anySuccess = true; // 該用戶流程走完（發送成功或無內容）
     } catch (e) {
-      logSendError("每日報告", `處理 ${userId}`, e);
+      await logSendError("每日報告", `處理 ${userId}`, e, env);
     }
   }
 

@@ -165,27 +165,38 @@ async function callAI(env, prompt, opts = {}) {
   const model = opts.model || env.TASK_AI_MODEL || "openai/gpt-6-luna";
   let rawContent = "";
   try {
-    const res = await fetch('https://gen.pollinations.ai/v1/chat/completions', {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${env.POLLINATIONS_API_KEY}`,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({
-        model,
-        messages: [{ role: "user", content: prompt }],
-        jsonMode: true
-      }),
-      timeout: 15000
-    });
-
-    if (!res.ok) {
-       const errText = await res.text();
-       throw new Error(`API Status ${res.status}: ${errText}`);
+    // 標準 fetch 不理 timeout 參數；用 AbortController 做真正的 20 秒上限，
+    // 避免 AI 卡住時整個摘要流程被 Worker 逾時殺掉（無遺言）
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), 20000);
+    let res, text;
+    try {
+      res = await fetch('https://gen.pollinations.ai/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${env.POLLINATIONS_API_KEY}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          model,
+          messages: [{ role: "user", content: prompt }],
+          jsonMode: true
+        }),
+        signal: ac.signal,
+      });
+      if (!res.ok) {
+        const errText = await res.text();
+        throw new Error(`API Status ${res.status}: ${errText}`);
+      }
+      text = await res.text();
+    } catch (e) {
+      if (e?.name === "AbortError") throw new Error("AI 呼叫逾時（20 秒）");
+      throw e;
+    } finally {
+      clearTimeout(timer);
     }
 
     // 先檢查 response 是否為空
-    const text = await res.text();
     if (!text || text.trim() === "") {
       throw new Error("API returned empty response");
     }

@@ -7,7 +7,7 @@
 // 5. 郵件摘要呼叫強模型 (預設 openai/gpt-6-luna)；一般一句話辨識維持輕量 openai-fast
 import * as chrono from "chrono-node";
 import { fetchMail, buildRedactor } from "./pop3.js";
-import { addTodosBatch, getEmailState, saveEmailState } from "./db.js";
+import { addTodosBatch, getEmailState, saveEmailState, setEmailBacklog, markDigestAttempt, markDigestAlert, startDigestRun, finishDigestRun, finalizeStaleDigestRuns, getRecentDigestRuns, getRecentBotEvents } from "./db.js";
 import { getNowTaipei, localDateToUtcTs, formatDateTimeSmart, formatDateSmart } from "./time.js";
 import { callAI } from "./ai.js";
 import { parseAITimeExpression } from "./router.js";
@@ -302,40 +302,105 @@ const STAGE_LABEL = {
   session: "連線中斷或協定錯誤",
 };
 
+// 重試/續跑節流：至少間隔 5 分鐘（對學校伺服器友善，避免看起來像攻擊）
+const RETRY_GAP_SEC = 300;
+// 超過 10 分鐘還沒收尾 = 被 CPU/逾時殺掉
+const STALE_RUN_SEC = 600;
+
+// 三波嘗試（台北時間）：09:00-09:04、09:30-09:34、10:30-10:34。
+// 搭配 5 分鐘節流，每天最多 3 次；backlog>0 時不受此限（每 5 分鐘續跑直到消化完）。
+export function isDigestWave(h, m) {
+  return (h === 9 && m < 4) || (h === 9 && m >= 28 && m < 34) || (h === 10 && m >= 28 && m < 34);
+}
+
+// 失敗通知：每信箱每天最多一次（不洗版），但絕不靜默
+async function notifyDigestFailure(env, api, target, mb, stage, error, today) {
+  try {
+    const st = await getEmailState(env, mb.key);
+    if (st.lastAlertDate === today) return;
+    if (!target || !api) return;
+    const detail = String(error?.message || error || "").slice(0, 160);
+    const label = STAGE_LABEL[stage] || stage || "未知錯誤";
+    await api.sendMessage(target,
+      `⚠️ <b>${esc(mb.name)}</b> 今日摘要失敗喵\n` +
+      `階段：${esc(label)}\n` +
+      `原因：<code>${esc(detail)}</code>\n` +
+      `最後成功：${esc(st.lastDigestDate || "還沒成功過")}\n` +
+      `系統會自動重試；也可以手動 /email_now`,
+      { parse_mode: "HTML" });
+    await markDigestAlert(env, mb.key, today);
+  } catch (e) {
+    console.error(`[email_digest][${mb.key}] 失敗通知送不出去:`, e?.message || e);
+  }
+}
+
 async function processOneMailbox(api, env, mb, { force = false, log = () => {} } = {}) {
   const state = await getEmailState(env, mb.key);
   const today = taipeiTodayStr();
   const nowTs = Math.floor(Date.now() / 1000);
-  const knownUids = new Set(state.processed);
+  const nowTaipei = getNowTaipei();
   const target = mb.chatId || env.DIGEST_CHAT_ID || null;
+  const backlog = Number(state.backlog) || 0;
   const isFirstRun = state.processed.length === 0;
   const sinceTs = isFirstRun ? nowTs - Math.round(mb.lookbackHours * 3600) : null;
+  const knownUids = new Set(state.processed);
 
-  log(`[${mb.key}] processed=${state.processed.length} lastDate=${state.lastDigestDate} firstRun=${isFirstRun}`);
-
-  if (!force && state.lastDigestDate === today) {
-    log(`[${mb.key}] 今日已跑過，跳過`);
-    return { key: mb.key, name: mb.name, skipped: true, count: 0 };
+  // 排程節流：backlog>0 時續跑（每 5 分鐘），否則只在三波內且今天還沒成功過
+  if (!force) {
+    const h = nowTaipei.getUTCHours();
+    const m = nowTaipei.getUTCMinutes();
+    const want = backlog > 0 ? true : (state.lastDigestDate !== today && isDigestWave(h, m));
+    if (!want) return { key: mb.key, name: mb.name, skipped: true, count: 0 };
+    if (nowTs - (Number(state.lastAttemptAt) || 0) < RETRY_GAP_SEC) {
+      log(`[${mb.key}] 距上次嘗試未滿 5 分鐘，跳過`);
+      return { key: mb.key, name: mb.name, skipped: true, count: 0 };
+    }
   }
+
+  log(`[${mb.key}] processed=${state.processed.length} lastDate=${state.lastDigestDate} backlog=${backlog} firstRun=${isFirstRun}`);
+
   if (!target) {
-    log(`[${mb.key}] 沒有 chat 目標（DB 沒有任何 user_id，也沒設 DIGEST_CHAT_ID），跳過`);
+    log(`[${mb.key}] 沒有 chat 目標（DB 沒有任何 user_id，也沒設 DIGEST_CHAT_ID）`);
     return { key: mb.key, name: mb.name, skipped: true, count: 0 };
   }
 
-  const res = await fetchMail(mb, { knownUids, sinceTs, maxCount: mb.maxMails || MAX_DIGEST_MAILS, full: true });
+  await markDigestAttempt(env, mb.key, nowTs);
+
+  // 上一輪若被 CPU/逾時殺掉（ended_at=NULL）→ 收尾並通知（不會靜默）
+  const stale = await finalizeStaleDigestRuns(env, mb.key, nowTs - STALE_RUN_SEC);
+  if (stale > 0) {
+    await notifyDigestFailure(env, api, target, mb, "killed", "上一輪執行未收尾（CPU/逾時）", today);
+  }
+
+  const runId = await startDigestRun(env, mb.key, today, nowTs);
+  try {
+    return await processMailboxInner(api, env, mb, { log, sinceTs, knownUids, target, state, today, nowTs, runId });
+  } catch (e) {
+    await finishDigestRun(env, runId, { ok: false, stage: "exception", error: String(e?.message || e) });
+    await notifyDigestFailure(env, api, target, mb, "exception", e, today);
+    console.error(`[email_digest][${mb.key}] 摘要例外:`, e);
+    return { key: mb.key, name: mb.name, skipped: false, ok: false, stage: "exception", error: String(e?.message || e) };
+  }
+}
+
+async function processMailboxInner(api, env, mb, { log, sinceTs, knownUids, target, state, today, nowTs, runId }) {
+  const res = await fetchMail(mb, { knownUids, sinceTs, maxCount: mb.maxMails || MAX_DIGEST_MAILS, full: true, firstRun: state.processed.length === 0 });
   if (!res.ok) {
     const stageMsg = STAGE_LABEL[res.stage] || res.stage || "未知錯誤";
-    if (target && api) {
-      try {
-        await api.sendMessage(target, `❌ <b>${esc(mb.name)}</b> 郵件檢查失敗喵：\n${esc(stageMsg)}\n<code>${esc(String(res.error || "")).slice(0, 140)}</code>`, { parse_mode: "HTML" });
-      } catch {}
-    }
+    await finishDigestRun(env, runId, { ok: false, stage: res.stage || "fetch", error: res.error });
+    await notifyDigestFailure(env, api, target, mb, res.stage || "fetch", `${stageMsg}｜${res.error || ""}`, today);
     return { key: mb.key, name: mb.name, skipped: false, ok: false, stage: res.stage, error: String(res.error || "") };
   }
 
+  const remaining = Number(res.remaining) || 0;
+
   if (!res.mails.length) {
-    await saveEmailState(env, mb.key, [...knownUids], today);
-    return { key: mb.key, name: mb.name, skipped: false, ok: true, count: 0 };
+    // 首次回看若時間窗內沒有信，把目前信箱的 UID 全部記為已處理，避免每次都被當成 firstRun
+    const mark = (state.processed.length === 0 && Array.isArray(res.uids)) ? res.uids : [...knownUids];
+    await saveEmailState(env, mb.key, mark, today);
+    await setEmailBacklog(env, mb.key, 0);
+    await finishDigestRun(env, runId, { ok: true, mails: 0, items: 0 });
+    return { key: mb.key, name: mb.name, skipped: false, ok: true, count: 0, remaining: 0 };
   }
 
   // 去識別化: 全域 REDACT_PATTERNS (換行分隔) + 信箱設定內的 patterns
@@ -399,7 +464,7 @@ async function processOneMailbox(api, env, mb, { force = false, log = () => {} }
   let msg;
   if (items.length) {
     msg = renderDigestMessage(mb.name, today, items);
-    if (failedCount > 0) msg += `\n\n⚠️ ${failedCount} 封 AI 摘要失敗（未列入清單）`;
+    if (failedCount > 0) msg += `\n\n⚠️ ${failedCount} 封 AI 解析失敗`;
     if (blankNote) msg += blankNote;
     if (validItems.length && addErrMsg === null) {
       msg += `\n\n✅ <b>已自動加入 ${validItems.length} 筆待辦喵～</b>（之後可用 /list 檢視，🗑️ 認定誤植可刪除）`;
@@ -426,14 +491,19 @@ async function processOneMailbox(api, env, mb, { force = false, log = () => {} }
         await api.sendMessage(target, plain);
       } catch (e2) {
         console.error(`[email_digest][${mb.key}] 送出摘要失敗:`, e2);
+        await finishDigestRun(env, runId, { ok: false, stage: "send", error: String(e2?.message || e2) });
+        await notifyDigestFailure(env, api, target, mb, "send", e2, today);
         return { key: mb.key, name: mb.name, skipped: false, ok: false, stage: "send", error: String(e2?.message || e2) };
       }
     }
   }
 
+  // 送出成功後才寫狀態；剩餘封數寫入 backlog，下一輪（每 5 分鐘）自動續跑
   const newUids = res.mails.map((m) => m.uid);
   await saveEmailState(env, mb.key, [...state.processed, ...newUids], today);
-  return { key: mb.key, name: mb.name, skipped: false, ok: true, count: res.mails.length, digestItems: items.length, autoAdded: validItems.length, addErrMsg };
+  await setEmailBacklog(env, mb.key, remaining);
+  await finishDigestRun(env, runId, { ok: true, mails: res.mails.length, items: items.length });
+  return { key: mb.key, name: mb.name, skipped: false, ok: true, count: res.mails.length, remaining, digestItems: items.length, autoAdded: validItems.length, addErrMsg };
 }
 
 // ============== 排程 / 手動入口 ==============
@@ -520,10 +590,29 @@ export async function handleEmailStatus(ctx, env) {
   const lines = [];
   for (const mb of mbs) {
     const st = await getEmailState(env, mb.key);
-    lines.push(`📪 <b>${esc(mb.name)}</b> (key 先別管)\n   ⚙️ ${esc(mb.protocol)}://${esc(maskUser(mb.user))}@${esc(mb.host)}:${mb.port} (${esc(mb.mode)})\n   🕐 上次摘要：${esc(st.lastDigestDate || "還沒跑過")}\n   📂 已追蹤 UID：${st.processed.length}`);
+    const runs = await getRecentDigestRuns(env, mb.key, 3);
+    lines.push(`📪 <b>${esc(mb.name)}</b> (key 先別管)\n   ⚙️ ${esc(mb.protocol)}://${esc(maskUser(mb.user))}@${esc(mb.host)}:${mb.port} (${esc(mb.mode)})\n   🕐 上次摘要：${esc(st.lastDigestDate || "還沒跑過")}\n   📂 已追蹤 UID：${st.processed.length}\n   📥 剩餘待處理：${Number(st.backlog) || 0} 封`);
+    if (runs.length) {
+      const runLines = runs.map((r) => {
+        const t = new Date((r.started_at || 0) * 1000).toLocaleString("zh-TW", { timeZone: "Asia/Taipei", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false });
+        const status = r.ok ? "✅" : (r.ended_at ? "❌" : "⏱ 中斷");
+        const parts = [status, t];
+        if (r.stage) parts.push(esc(r.stage));
+        if (r.mails) parts.push(`${r.mails} 封`);
+        if (!r.ok && r.error) parts.push(esc(String(r.error).slice(0, 40)));
+        return "      " + parts.join(" · ");
+      });
+      lines.push(`   📜 最近執行：\n${runLines.join("\n")}`);
+    } else {
+      lines.push("   📜 最近執行：尚無紀錄");
+    }
   }
+  const events = await getRecentBotEvents(env, 3);
+  const eventText = events.length
+    ? `\n\n🩺 最近系統事件：\n${events.map((e) => `   • ${esc(e.kind)}/${esc(e.stage)}：${esc(String(e.error || "").slice(0, 60))}`).join("\n")}`
+    : "";
   const redNote = env.REDACT_PATTERNS ? `有設定` : "使用內建預設";
-  return ctx.reply(`📬 <b>Email 摘要狀態喵～</b>\n\n${lines.join("\n")}\n\n🗄 設定來源：${env.EMAIL_ACCOUNTS ? "<code>EMAIL_ACCOUNTS</code> (JSON)" : "扁平設定 (POP3_*)"}\n🤖 摘要模型：${esc(mbs[0].emailModel)}\n🈸 去識別化：${redNote}`, { parse_mode: "HTML" });
+  return ctx.reply(`📬 <b>Email 摘要狀態喵～</b>\n\n${lines.join("\n")}\n\n🗄 設定來源：${env.EMAIL_ACCOUNTS ? "<code>EMAIL_ACCOUNTS</code> (JSON)" : "扁平設定 (POP3_*)"}\n🤖 摘要模型：${esc(mbs[0].emailModel)}\n🈸 去識別化：${redNote}${eventText}`, { parse_mode: "HTML" });
 }
 
 // /email_raw 診斷：把 AI 實際吃到的主旨+內文原樣貼出來（不寫狀態、不影響 processed UIDs）

@@ -1,6 +1,9 @@
 // db.js - 資料庫操作模組
 import { Bot, InlineKeyboard } from "grammy";
 
+// email_state migration 每個 isolate 只嘗試一次（initDatabase 在每個 request 都會跑）
+let emailStateMigrated = false;
+
 // 資料庫初始化
 async function initDatabase(env) {
   try {
@@ -72,6 +75,54 @@ async function initDatabase(env) {
   } catch (e) {
     console.error("processed_updates 初始化失敗:", e.message);
   }
+
+  // Email 摘要執行紀錄（每次嘗試一筆；被 CPU/逾時殺掉時 ended_at 會是 NULL → 下次可偵測）
+  try {
+    await env.DB.prepare(`
+      CREATE TABLE IF NOT EXISTS digest_runs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        mailbox_key TEXT NOT NULL,
+        run_date TEXT NOT NULL DEFAULT '',
+        started_at INTEGER NOT NULL,
+        ended_at INTEGER,
+        ok INTEGER DEFAULT 0,
+        stage TEXT DEFAULT '',
+        error TEXT DEFAULT '',
+        mails INTEGER DEFAULT 0,
+        items INTEGER DEFAULT 0
+      )
+    `).run();
+  } catch (e) {
+    console.error("digest_runs 初始化失敗:", e.message);
+  }
+
+  // 系統事件（提醒/每日報告等失敗的持久紀錄；/diag 可查）
+  try {
+    await env.DB.prepare(`
+      CREATE TABLE IF NOT EXISTS bot_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        kind TEXT DEFAULT '',
+        stage TEXT DEFAULT '',
+        error TEXT DEFAULT '',
+        created_at INTEGER NOT NULL
+      )
+    `).run();
+  } catch (e) {
+    console.error("bot_events 初始化失敗:", e.message);
+  }
+
+  // email_state 新欄位（舊 DB 逐欄 ALTER；重複欄位錯誤屬正常，吞掉）
+  // 只在 isolate 第一次初始化時嘗試，避免每個 webhook 都打 3 次失敗寫入
+  if (!emailStateMigrated) {
+    for (const ddl of [
+      "ALTER TABLE email_state ADD COLUMN backlog INTEGER DEFAULT 0",
+      "ALTER TABLE email_state ADD COLUMN last_attempt_at INTEGER DEFAULT 0",
+      "ALTER TABLE email_state ADD COLUMN last_alert_date TEXT DEFAULT ''",
+    ]) {
+      try { await env.DB.prepare(ddl).run(); } catch {}
+    }
+    emailStateMigrated = true;
+  }
 }
 
 // --- email_state 操作 ---
@@ -79,21 +130,146 @@ async function initDatabase(env) {
 async function getEmailState(env, mailboxKey) {
   try {
     const row = await env.DB.prepare("SELECT * FROM email_state WHERE mailbox_key = ?").bind(mailboxKey).first();
-    if (!row) return { processed: [], lastDigestDate: "" };
+    if (!row) return { processed: [], lastDigestDate: "", backlog: 0, lastAttemptAt: 0, lastAlertDate: "" };
     let processed = [];
     try { processed = JSON.parse(row.processed_uidls || "[]"); } catch { processed = []; }
-    return { processed, lastDigestDate: row.last_digest_date || "" };
+    return {
+      processed,
+      lastDigestDate: row.last_digest_date || "",
+      backlog: Number(row.backlog) || 0,
+      lastAttemptAt: Number(row.last_attempt_at) || 0,
+      lastAlertDate: row.last_alert_date || "",
+    };
   } catch (e) {
     // 靜默回預設值會讓同一封信被重複處理，必須留下紀錄
     console.error("[email_state] 讀取失敗(回預設值):", e?.message || e);
-    return { processed: [], lastDigestDate: "" };
+    return { processed: [], lastDigestDate: "", backlog: 0, lastAttemptAt: 0, lastAlertDate: "" };
+  }
+}
+
+// 剩餘待處理封數（backlog > 0 時 cron 會繼續消化，不受 9 點窗口限制）
+async function setEmailBacklog(env, mailboxKey, n) {
+  try {
+    const v = Math.max(0, Number(n) || 0);
+    await env.DB.prepare(`
+      INSERT INTO email_state (mailbox_key, backlog, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)
+      ON CONFLICT(mailbox_key) DO UPDATE SET backlog = excluded.backlog, updated_at = CURRENT_TIMESTAMP
+    `).bind(mailboxKey, v).run();
+  } catch (e) {
+    console.error("[email_state] backlog 儲存失敗:", e?.message || e);
+  }
+}
+
+// 記錄本次嘗試時間（重試至少間隔 5 分鐘，避免對學校伺服器連發）
+async function markDigestAttempt(env, mailboxKey, ts) {
+  try {
+    await env.DB.prepare(`
+      INSERT INTO email_state (mailbox_key, last_attempt_at, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)
+      ON CONFLICT(mailbox_key) DO UPDATE SET last_attempt_at = excluded.last_attempt_at, updated_at = CURRENT_TIMESTAMP
+    `).bind(mailboxKey, Number(ts) || 0).run();
+  } catch (e) {
+    console.error("[email_state] attempt 儲存失敗:", e?.message || e);
+  }
+}
+
+// 今日已發過失敗通知（每信箱每天最多一次）
+async function markDigestAlert(env, mailboxKey, date) {
+  try {
+    await env.DB.prepare(`
+      INSERT INTO email_state (mailbox_key, last_alert_date, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)
+      ON CONFLICT(mailbox_key) DO UPDATE SET last_alert_date = excluded.last_alert_date, updated_at = CURRENT_TIMESTAMP
+    `).bind(mailboxKey, String(date || "")).run();
+  } catch (e) {
+    console.error("[email_state] alert 儲存失敗:", e?.message || e);
+  }
+}
+
+// --- digest_runs（每次摘要嘗試的生命週期） ---
+async function startDigestRun(env, mailboxKey, runDate, startedAt) {
+  try {
+    const res = await env.DB.prepare(
+      "INSERT INTO digest_runs (mailbox_key, run_date, started_at) VALUES (?, ?, ?)"
+    ).bind(mailboxKey, String(runDate || ""), Number(startedAt) || Math.floor(Date.now() / 1000)).run();
+    return res?.meta?.last_row_id ?? null;
+  } catch (e) {
+    console.error("[digest_runs] 開始紀錄失敗:", e?.message || e);
+    return null;
+  }
+}
+
+async function finishDigestRun(env, id, { ok = false, stage = "", error = "", mails = 0, items = 0 } = {}) {
+  if (!id) return;
+  try {
+    await env.DB.prepare(
+      "UPDATE digest_runs SET ended_at = ?, ok = ?, stage = ?, error = ?, mails = ?, items = ? WHERE id = ?"
+    ).bind(
+      Math.floor(Date.now() / 1000), ok ? 1 : 0, String(stage || ""),
+      String(error || "").slice(0, 300), Number(mails) || 0, Number(items) || 0, id
+    ).run();
+  } catch (e) {
+    console.error("[digest_runs] 結束紀錄失敗:", e?.message || e);
+  }
+}
+
+// 被 CPU/逾時殺掉的執行沒有 ended_at：下次啟動時收尾並回報筆數（用於通知「上一輪被中止」）
+async function finalizeStaleDigestRuns(env, mailboxKey, olderThanTs) {
+  try {
+    const res = await env.DB.prepare(
+      "UPDATE digest_runs SET ended_at = ?, ok = 0, stage = 'killed', error = '執行未收尾（CPU/逾時）' WHERE mailbox_key = ? AND ended_at IS NULL AND started_at < ?"
+    ).bind(Math.floor(Date.now() / 1000), mailboxKey, Number(olderThanTs) || 0).run();
+    return res?.meta?.changes || 0;
+  } catch (e) {
+    console.error("[digest_runs] 收尾失敗:", e?.message || e);
+    return 0;
+  }
+}
+
+async function getRecentDigestRuns(env, mailboxKey, limit = 3) {
+  try {
+    const { results } = await env.DB.prepare(
+      "SELECT run_date, started_at, ended_at, ok, stage, error, mails, items FROM digest_runs WHERE mailbox_key = ? ORDER BY id DESC LIMIT ?"
+    ).bind(mailboxKey, Math.max(1, Number(limit) || 3)).all();
+    return results || [];
+  } catch (e) {
+    console.error("[digest_runs] 查詢失敗:", e?.message || e);
+    return [];
+  }
+}
+
+// --- bot_events（提醒/每日報告失敗的持久紀錄） ---
+async function logBotEvent(env, kind, stage, error) {
+  if (!env?.DB) return;
+  try {
+    await env.DB.prepare(
+      "INSERT INTO bot_events (kind, stage, error, created_at) VALUES (?, ?, ?, ?)"
+    ).bind(String(kind || ""), String(stage || ""), String(error || "").slice(0, 300), Math.floor(Date.now() / 1000)).run();
+  } catch {}
+}
+
+async function getRecentBotEvents(env, limit = 5) {
+  try {
+    const { results } = await env.DB.prepare(
+      "SELECT kind, stage, error, created_at FROM bot_events ORDER BY id DESC LIMIT ?"
+    ).bind(Math.max(1, Number(limit) || 5)).all();
+    return results || [];
+  } catch {
+    return [];
+  }
+}
+
+async function cleanupBotEvents(env, days = 14) {
+  try {
+    await env.DB.prepare("DELETE FROM bot_events WHERE created_at < ?")
+      .bind(Math.floor(Date.now() / 1000) - days * 86400).run();
+  } catch (e) {
+    console.error("[bot_events] 清理失敗:", e?.message || e);
   }
 }
 
 async function saveEmailState(env, mailboxKey, processed, lastDigestDate) {
-  // processed 上限 500，超出時保留最新的（陣列尾端）
+  // processed 上限 5000（約 100KB）：UID 太少會讓「所有未處理」把古董信翻出來重抓
   let arr = Array.isArray(processed) ? processed : [];
-  if (arr.length > 500) arr = arr.slice(-500);
+  if (arr.length > 5000) arr = arr.slice(-5000);
   await env.DB.prepare(`
     INSERT INTO email_state (mailbox_key, processed_uidls, last_digest_date, updated_at)
     VALUES (?, ?, ?, CURRENT_TIMESTAMP)
@@ -332,5 +508,15 @@ export {
   savePendingDeleteIds,
   clearPendingDelete,
   claimUpdate,
-  cleanupProcessedUpdates
+  cleanupProcessedUpdates,
+  setEmailBacklog,
+  markDigestAttempt,
+  markDigestAlert,
+  startDigestRun,
+  finishDigestRun,
+  finalizeStaleDigestRuns,
+  getRecentDigestRuns,
+  logBotEvent,
+  getRecentBotEvents,
+  cleanupBotEvents
 };
