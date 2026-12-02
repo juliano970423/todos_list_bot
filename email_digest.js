@@ -7,7 +7,7 @@
 // 5. 郵件摘要呼叫強模型 (預設 openai/gpt-6-luna)；一般一句話辨識維持輕量 openai-fast
 import * as chrono from "chrono-node";
 import { fetchMail, buildRedactor } from "./pop3.js";
-import { addTodosBatch, getEmailState, saveEmailState, setEmailBacklog, markDigestAttempt, markDigestAlert, startDigestRun, finishDigestRun, finalizeStaleDigestRuns, getRecentDigestRuns, getRecentBotEvents, requestDigestNow, rearmDigestRequest, consumeForceRequest, clearPendingDigest, claimDigestLease, releaseDigestLease } from "./db.js";
+import { addTodosBatch, getEmailState, saveEmailState, setEmailBacklog, markDigestAttempt, markDigestAlert, startDigestRun, finishDigestRun, finalizeStaleDigestRuns, getRecentDigestRuns, getRecentBotEvents, requestDigestNow, rearmDigestRequest, consumeForceRequest, clearPendingDigest, saveEmailBaseline, claimDigestLease, releaseDigestLease } from "./db.js";
 import { getNowTaipei, localDateToUtcTs, formatDateTimeSmart, formatDateSmart } from "./time.js";
 import { callAI } from "./ai.js";
 import { parseAITimeExpression } from "./router.js";
@@ -15,6 +15,9 @@ import { parseAITimeExpression } from "./router.js";
 const MAX_DIGEST_MAILS = 25;
 // 每輪實際處理上限：批次小 → 每次 cron 執行都遠低於 Worker 限制，剩的由下一輪接手
 const DEFAULT_DIGEST_BATCH = 5;
+// 歷史基準：累積未處理超過門檻時，只保留最新 N 封（預設涵蓋上週五至今 <50 封的範圍）
+const DEFAULT_HISTORY_KEEP = 50;
+const DEFAULT_BASELINE_TRIGGER = 100;
 // 手動佇列的節奏：2 分鐘一輪（cron 週期），比自動的 5 分鐘積極，但仍在友善範圍
 const FORCE_GAP_SEC = 90;
 // 跨 isolate 租約（> 最壞單輪時間）
@@ -30,6 +33,16 @@ export function digestBatchSize(env, mb) {
   const want = Number.isFinite(envN) && envN > 0 ? envN : DEFAULT_DIGEST_BATCH;
   const cap = Number(mb?.maxMails) > 0 ? Number(mb.maxMails) : MAX_DIGEST_MAILS;
   return Math.max(1, Math.min(want, cap));
+}
+
+// 歷史基準設定（EMAIL_HISTORY_KEEP / EMAIL_BASELINE_TRIGGER 可覆寫）
+export function digestBaselineConfig(env) {
+  const keep = parseInt(env?.EMAIL_HISTORY_KEEP ?? "", 10);
+  const trigger = parseInt(env?.EMAIL_BASELINE_TRIGGER ?? "", 10);
+  return {
+    keepNewest: Number.isFinite(keep) && keep > 0 ? keep : DEFAULT_HISTORY_KEEP,
+    baselineTrigger: Number.isFinite(trigger) && trigger > 0 ? trigger : DEFAULT_BASELINE_TRIGGER,
+  };
 }
 
 const CATEGORY_EMOJI = {
@@ -379,12 +392,13 @@ async function processOneMailbox(api, env, mb, { force = false, log = () => {} }
   const nowTaipei = getNowTaipei();
   const target = mb.chatId || env.DIGEST_CHAT_ID || null;
   const backlog = Number(state.backlog) || 0;
-  const isFirstRun = state.processed.length === 0;
+  const isFirstRun = state.processed.length === 0 && (state.baseline || []).length === 0;
   const sinceTs = isFirstRun ? nowTs - Math.round(mb.lookbackHours * 3600) : null;
-  const knownUids = new Set(state.processed);
   // 手動請求可能來自另一個 isolate（webhook 只寫 DB 旗標），所以不能只看參數
   const requested = Number(state.forceRequestedAt) > 0;
   const forced = force || requested;
+  // 歷史基準的信視為已處理（不下载、不呼叫 AI）
+  const knownUids = new Set([...state.processed, ...(state.baseline || [])]);
 
   // 排程節流：backlog>0 時續跑（每 5 分鐘），否則只在三波內且今天還沒成功過
   if (forced) {
@@ -447,8 +461,13 @@ async function processOneMailbox(api, env, mb, { force = false, log = () => {} }
 
 async function processMailboxInner(api, env, mb, { log, sinceTs, knownUids, target, state, today, nowTs, runId, requested = false }) {
   const batchSize = digestBatchSize(env, mb);
+  const { keepNewest, baselineTrigger } = digestBaselineConfig(env);
   const t0 = Date.now();
-  const res = await fetchMail(mb, { knownUids, sinceTs, maxCount: batchSize, full: true, firstRun: state.processed.length === 0 });
+  const res = await fetchMail(mb, {
+    knownUids, sinceTs, maxCount: batchSize, full: true,
+    firstRun: state.processed.length === 0 && (state.baseline || []).length === 0,
+    keepNewest, baselineTrigger,
+  });
   const fetchMs = Date.now() - t0;
   if (!res.ok) {
     const stageMsg = STAGE_LABEL[res.stage] || res.stage || "未知錯誤";
@@ -459,6 +478,24 @@ async function processMailboxInner(api, env, mb, { log, sinceTs, knownUids, targ
         `❌ <b>${esc(mb.name)}</b> 摘要失敗喵（${esc(stageMsg)}）\n<code>${esc(String(res.error || "").slice(0, 120))}</code>\n稍後自動重試，也可以再打 /email_now`);
     }
     return { key: mb.key, name: mb.name, skipped: false, ok: false, stage: res.stage, error: String(res.error || "") };
+  }
+
+  // 歷史基準：太舊的信一次標記（不下载、不呼叫 AI），只通知一次
+  if (Array.isArray(res.baselineUids) && res.baselineUids.length) {
+    const merged = Array.from(new Set([...(state.baseline || []), ...res.baselineUids]));
+    await saveEmailBaseline(env, mb.key, merged, nowTs);
+    log(`[${mb.key}] 歷史基準：新增 ${res.baselineUids.length} 封（累計 ${merged.length}）`);
+    if (target && api) {
+      try {
+        await api.sendMessage(target,
+          `🗂 <b>${esc(mb.name)}</b> 歷史基準已建立喵\n` +
+          `較舊的 ${res.baselineUids.length} 封已標記為歷史（不列入摘要，仍留在信箱）。\n` +
+          `接下來只補最新 ${keepNewest} 封，之後的新信一封都不漏。`,
+          { parse_mode: "HTML" });
+      } catch (e) {
+        console.error(`[email_digest][${mb.key}] 歷史基準通知失敗:`, e?.message || e);
+      }
+    }
   }
 
   const remaining = Number(res.remaining) || 0;
@@ -725,7 +762,7 @@ export async function handleEmailStatus(ctx, env) {
   for (const mb of mbs) {
     const st = await getEmailState(env, mb.key);
     const runs = await getRecentDigestRuns(env, mb.key, 3);
-    lines.push(`📪 <b>${esc(mb.name)}</b> (key 先別管)\n   ⚙️ ${esc(mb.protocol)}://${esc(maskUser(mb.user))}@${esc(mb.host)}:${mb.port} (${esc(mb.mode)})\n   🕐 上次摘要：${esc(st.lastDigestDate || "還沒跑過")}\n   📂 已追蹤 UID：${st.processed.length}\n   📥 剩餘待處理：${Number(st.backlog) || 0} 封\n   🧾 每輪上限：${digestBatchSize(env, mb)} 封\n   🔒 執行中：${Number(st.runningUntil) > Math.floor(Date.now() / 1000) ? "是" : "否"}\n   📥 手動佇列：${Number(st.forceRequestedAt) > 0 ? "排隊中（下一輪接手）" : "無"}`);
+    lines.push(`📪 <b>${esc(mb.name)}</b> (key 先別管)\n   ⚙️ ${esc(mb.protocol)}://${esc(maskUser(mb.user))}@${esc(mb.host)}:${mb.port} (${esc(mb.mode)})\n   🕐 上次摘要：${esc(st.lastDigestDate || "還沒跑過")}\n   📂 已追蹤 UID：${st.processed.length}${st.baselineCount > 0 ? `\n   🗂 歷史基準：${st.baselineCount} 封${st.baselineAt ? `（${new Date(st.baselineAt * 1000).toLocaleDateString("zh-TW", { timeZone: "Asia/Taipei" })}）` : ""}` : ""}\n   📥 剩餘待處理：${Number(st.backlog) || 0} 封\n   🧾 每輪上限：${digestBatchSize(env, mb)} 封\n   🔒 執行中：${Number(st.runningUntil) > Math.floor(Date.now() / 1000) ? "是" : "否"}\n   📥 手動佇列：${Number(st.forceRequestedAt) > 0 ? "排隊中（下一輪接手）" : "無"}`);
     if (runs.length) {
       const runLines = runs.map((r) => {
         const t = new Date((r.started_at || 0) * 1000).toLocaleString("zh-TW", { timeZone: "Asia/Taipei", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false });

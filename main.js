@@ -70,6 +70,7 @@ export default {
  • <code>/email_status</code> - 查看信箱連線設定、摘要模型與上次摘要時間
  • <code>/email_raw [N]</code> - 診斷：看 AI 實際收到的信件內容喵（預設 5 封，可指定如 <code>/email_raw 15</code>）
  • 每天早上 9 點 (台北時間) 自動推送一次摘要喵
+ • 歷史基準：未處理超過 100 封時，只補最新 50 封，其餘標記為歷史（EMAIL_HISTORY_KEEP / EMAIL_BASELINE_TRIGGER 可調）
  • 設定方式 1（最簡單）：在 Cloudflare 設定 secrets
    - <code>POP3_HOST</code> = msa.ntu.edu.tw
    - <code>POP3_PORT</code> = 995

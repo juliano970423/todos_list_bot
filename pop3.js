@@ -289,9 +289,11 @@ export class MimeCollector {
 //   maxCount: number        最多回傳幾封（最新的優先）
 //   topLines: number        每封 TOP 抓幾行內容
 //   full: boolean           true = 整信抓回（RETR），摘要品質依賴完整內文時用
-// 回傳 {ok, count, mails:[{uid,n,subject,from,date,ts,text}], stage?, error?, steps}
+//   keepNewest: number      歷史基準：累積未處理太多時，工作隊列只留最新 N 封
+//   baselineTrigger: number 未處理超過這個數量才啟用歷史基準（避免正常積壓被跳過）
+// 回傳 {ok, count, mails, baselineUids, ...}
 export async function fetchMail(inbox, opts = {}) {
-  const { knownUids = new Set(), sinceTs = null, maxCount = 25, topLines = 120, full = false, firstRun = false } = opts;
+  const { knownUids = new Set(), sinceTs = null, maxCount = 25, topLines = 120, full = false, firstRun = false, keepNewest = 0, baselineTrigger = 0 } = opts;
   const host = inbox.host, port = inbox.port || 995, mode = inbox.mode || "tls";
   const steps = [];
   let p = null;
@@ -336,6 +338,16 @@ export async function fetchMail(inbox, opts = {}) {
     let unprocessed = all.filter(x => !knownUids.has(x.uid));
     // 首次回看：只看最新的一小段（時間窗由 sinceTs 過濾），避免把整年份古董信算成 backlog
     unprocessed.sort((a, b) => b.n - a.n);
+
+    // 歷史基準（一次性防爆）：未處理量超過門檻時，只保留最新 keepNewest 封，
+    // 其餘（幾乎都是 Bot 上線前的舊公告）標記為歷史，不下载、不呼叫 AI。
+    // 低於門檻不啟用，避免「出國一週回來 80 封新信」被靜默跳過。
+    let baselineUids = [];
+    if (!firstRun && keepNewest > 0 && baselineTrigger > 0 && unprocessed.length > baselineTrigger) {
+      baselineUids = unprocessed.slice(keepNewest).map(x => x.uid);
+      unprocessed = unprocessed.slice(0, keepNewest);
+    }
+
     if (firstRun) unprocessed = unprocessed.slice(0, maxCount * 2);
     // 最新優先消化：每輪最多 maxCount 封，其餘留給下一輪（backlog），一封都不丟
     const batch = unprocessed.slice(0, maxCount);
@@ -394,7 +406,7 @@ export async function fetchMail(inbox, opts = {}) {
     // 過濾時間窗 + 依時間排序（筆數已在上面用 maxCount 控制）
     let list = sinceTs != null ? mails.filter(m => (m.ts || 0) >= sinceTs) : mails;
     list.sort((a, b) => (a.ts || 0) - (b.ts || 0));
-    return { ok: true, count, mails: list, remaining, uids: all.map(x => x.uid), steps };
+    return { ok: true, count, mails: list, remaining, uids: all.map(x => x.uid), baselineUids, steps };
   } catch (e) {
     try { p?.close(); } catch {}
     return { ok: false, stage: "session", error: String(e).slice(0, 300), steps };

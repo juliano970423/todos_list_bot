@@ -126,6 +126,10 @@ async function initDatabase(env) {
       "ALTER TABLE email_state ADD COLUMN pending_message_id INTEGER DEFAULT 0",
       // 階段耗時（fetch/ai/send ms），下次變慢時不用再猜
       "ALTER TABLE digest_runs ADD COLUMN detail TEXT DEFAULT ''",
+      // 歷史基準：太舊、已失時效的信一次標記，不進摘要（與 processed 分開存，可安全重掃）
+      "ALTER TABLE email_state ADD COLUMN baseline_uidls TEXT DEFAULT '[]'",
+      "ALTER TABLE email_state ADD COLUMN baseline_at INTEGER DEFAULT 0",
+      "ALTER TABLE email_state ADD COLUMN baseline_count INTEGER DEFAULT 0",
     ]) {
       try { await env.DB.prepare(ddl).run(); } catch {}
     }
@@ -136,12 +140,14 @@ async function initDatabase(env) {
 // --- email_state 操作 ---
 
 async function getEmailState(env, mailboxKey) {
-  const empty = { processed: [], lastDigestDate: "", backlog: 0, lastAttemptAt: 0, lastAlertDate: "", forceRequestedAt: 0, runningUntil: 0, pendingChatId: "", pendingMessageId: 0 };
+  const empty = { processed: [], lastDigestDate: "", backlog: 0, lastAttemptAt: 0, lastAlertDate: "", forceRequestedAt: 0, runningUntil: 0, pendingChatId: "", pendingMessageId: 0, baseline: [], baselineAt: 0, baselineCount: 0 };
   try {
     const row = await env.DB.prepare("SELECT * FROM email_state WHERE mailbox_key = ?").bind(mailboxKey).first();
     if (!row) return empty;
     let processed = [];
     try { processed = JSON.parse(row.processed_uidls || "[]"); } catch { processed = []; }
+    let baseline = [];
+    try { baseline = JSON.parse(row.baseline_uidls || "[]"); } catch { baseline = []; }
     return {
       processed,
       lastDigestDate: row.last_digest_date || "",
@@ -152,6 +158,9 @@ async function getEmailState(env, mailboxKey) {
       runningUntil: Number(row.running_until) || 0,
       pendingChatId: row.pending_chat_id ? String(row.pending_chat_id) : "",
       pendingMessageId: Number(row.pending_message_id) || 0,
+      baseline,
+      baselineAt: Number(row.baseline_at) || 0,
+      baselineCount: Number(row.baseline_count) || 0,
     };
   } catch (e) {
     // 靜默回預設值會讓同一封信被重複處理，必須留下紀錄
@@ -202,6 +211,35 @@ async function clearPendingDigest(env, mailboxKey) {
     ).bind(mailboxKey).run();
   } catch (e) {
     console.error("[email_state] 清除佔位訊息失敗:", e?.message || e);
+  }
+}
+
+// 歷史基準：太舊信件一次標記（獨立欄位，之後要重掃只要清掉這個清單）
+async function saveEmailBaseline(env, mailboxKey, uids, ts) {
+  let arr = Array.isArray(uids) ? uids : [];
+  if (arr.length > 5000) arr = arr.slice(-5000);
+  try {
+    await env.DB.prepare(`
+      INSERT INTO email_state (mailbox_key, baseline_uidls, baseline_at, baseline_count, updated_at)
+      VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+      ON CONFLICT(mailbox_key) DO UPDATE SET
+        baseline_uidls = excluded.baseline_uidls,
+        baseline_at = excluded.baseline_at,
+        baseline_count = excluded.baseline_count,
+        updated_at = CURRENT_TIMESTAMP
+    `).bind(mailboxKey, JSON.stringify(arr), Number(ts) || Math.floor(Date.now() / 1000), arr.length).run();
+  } catch (e) {
+    console.error("[email_state] 歷史基準儲存失敗:", e?.message || e);
+  }
+}
+
+async function clearEmailBaseline(env, mailboxKey) {
+  try {
+    await env.DB.prepare(
+      "UPDATE email_state SET baseline_uidls = '[]', baseline_at = 0, baseline_count = 0, updated_at = CURRENT_TIMESTAMP WHERE mailbox_key = ?"
+    ).bind(mailboxKey).run();
+  } catch (e) {
+    console.error("[email_state] 歷史基準清除失敗:", e?.message || e);
   }
 }
 
@@ -628,6 +666,8 @@ export {
   rearmDigestRequest,
   consumeForceRequest,
   clearPendingDigest,
+  saveEmailBaseline,
+  clearEmailBaseline,
   claimDigestLease,
   releaseDigestLease,
   hasDigestRequest,
